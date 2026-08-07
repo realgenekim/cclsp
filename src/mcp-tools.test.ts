@@ -273,6 +273,41 @@ describe('MCP Tool Handlers', () => {
       expect(result.structuredContent?.queries).toHaveLength(1);
     });
 
+    it('accepts the agent-native file and symbol argument names', async () => {
+      mockClient.findSymbolsByName.mockResolvedValue({
+        matches: [
+          {
+            name: 'myVar',
+            kind: 13,
+            position: { line: 3, character: 6 },
+            range: {
+              start: { line: 3, character: 0 },
+              end: { line: 3, character: 20 },
+            },
+          },
+        ],
+      });
+      mockClient.findReferences.mockResolvedValue([]);
+
+      await findReferencesTool.handler({ file: 'test.ts', symbol: 'myVar' }, asClient(mockClient));
+
+      expect(mockClient.findSymbolsByName).toHaveBeenCalledWith(
+        resolve('test.ts'),
+        'myVar',
+        undefined
+      );
+    });
+
+    it('returns an executable diagnostic instead of leaking a Node path error', async () => {
+      const result = await findReferencesTool.handler({ file: 'test.ts' }, asClient(mockClient));
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toBe(
+        'find_references requires file and symbol. Compatibility aliases: file_path and symbol_name.'
+      );
+      expect(mockClient.findSymbolsByName).not.toHaveBeenCalled();
+    });
+
     it('adds the smallest enclosing symbol and reads each reference file once per request', async () => {
       mockClient.findSymbolsByName.mockResolvedValue({
         matches: [

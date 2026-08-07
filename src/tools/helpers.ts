@@ -23,6 +23,13 @@ export function textResult(text: string): ToolResult {
   };
 }
 
+export function errorResult(text: string): ToolResult {
+  return {
+    content: [{ type: 'text', text }],
+    isError: true,
+  };
+}
+
 export function structuredResult(
   text: string,
   structuredContent: Record<string, unknown>

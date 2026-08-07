@@ -1,6 +1,6 @@
 import { displayUri } from '../utils.js';
 import { resolvePath, structuredResult, textResult } from './helpers.js';
-import type { ToolDefinition } from './registry.js';
+import { READ_ONLY_TOOL_ANNOTATIONS, type ToolDefinition } from './registry.js';
 
 function semanticLocation(uri: string, line: number, character: number): Record<string, unknown> {
   const resolved = displayUri(uri);
@@ -19,6 +19,7 @@ function formatSemanticLocation(location: Record<string, unknown>): string {
 
 export const findWorkspaceSymbolsTool: ToolDefinition = {
   name: 'find_workspace_symbols',
+  annotations: READ_ONLY_TOOL_ANNOTATIONS,
   description:
     'Search for symbols across the entire workspace by name. Returns matching symbols from all files.',
   inputSchema: {
@@ -60,6 +61,7 @@ export const findWorkspaceSymbolsTool: ToolDefinition = {
 
 export const prepareCallHierarchyTool: ToolDefinition = {
   name: 'prepare_call_hierarchy',
+  annotations: READ_ONLY_TOOL_ANNOTATIONS,
   description:
     'Get call hierarchy item at a position. Use this to prepare for incoming_calls or outgoing_calls.',
   inputSchema: {
@@ -117,6 +119,7 @@ export const prepareCallHierarchyTool: ToolDefinition = {
 
 export const getIncomingCallsTool: ToolDefinition = {
   name: 'get_incoming_calls',
+  annotations: READ_ONLY_TOOL_ANNOTATIONS,
   description:
     'Find all functions or methods that call the symbol at a position. This is a one-shot query; do not call prepare_call_hierarchy first. Returns compact text plus structured data.',
   inputSchema: {
@@ -195,6 +198,7 @@ export const getIncomingCallsTool: ToolDefinition = {
 
 export const getOutgoingCallsTool: ToolDefinition = {
   name: 'get_outgoing_calls',
+  annotations: READ_ONLY_TOOL_ANNOTATIONS,
   description:
     'Find all functions or methods called by the symbol at a position. This is a one-shot query; do not call prepare_call_hierarchy first. Preserves external library targets and returns compact text plus structured data.',
   inputSchema: {

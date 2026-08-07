@@ -3,13 +3,14 @@ import type { LSPClient } from '../lsp-client.js';
 import type { DocumentSymbol, Location, SymbolInformation } from '../types.js';
 import { displayUri } from '../utils.js';
 import {
+  errorResult,
   formatLocations,
   resolvePath,
   structuredResult,
   textResult,
   withWarning,
 } from './helpers.js';
-import type { ToolDefinition } from './registry.js';
+import { READ_ONLY_TOOL_ANNOTATIONS, type ToolDefinition } from './registry.js';
 import { enclosingSymbolAt } from './semantic-locations.js';
 
 type EnrichedReference = {
@@ -86,6 +87,7 @@ function formatEnrichedReference(reference: EnrichedReference): string {
 
 export const findDefinitionTool: ToolDefinition = {
   name: 'find_definition',
+  annotations: READ_ONLY_TOOL_ANNOTATIONS,
   description:
     'Find the definition of a symbol by name and kind in a file. Returns definitions for all matching symbols.',
   inputSchema: {
@@ -166,18 +168,27 @@ export const findDefinitionTool: ToolDefinition = {
 
 export const findReferencesTool: ToolDefinition = {
   name: 'find_references',
+  annotations: READ_ONLY_TOOL_ANNOTATIONS,
   description:
     'Find all references to a symbol across the workspace. Each result includes its enclosing symbol when the language server provides document symbols. Returns compact text plus structured data.',
   inputSchema: {
     type: 'object',
     properties: {
+      file: {
+        type: 'string',
+        description: 'Path to the file where the symbol is defined',
+      },
+      symbol: {
+        type: 'string',
+        description: 'Symbol name',
+      },
       file_path: {
         type: 'string',
-        description: 'The path to the file where the symbol is defined',
+        description: 'Compatibility alias for file',
       },
       symbol_name: {
         type: 'string',
-        description: 'The name of the symbol',
+        description: 'Compatibility alias for symbol',
       },
       symbol_kind: {
         type: 'string',
@@ -189,30 +200,41 @@ export const findReferencesTool: ToolDefinition = {
         default: true,
       },
     },
-    required: ['file_path', 'symbol_name'],
+    anyOf: [{ required: ['file', 'symbol'] }, { required: ['file_path', 'symbol_name'] }],
   },
   handler: async (args, client) => {
     const {
+      file,
+      symbol,
       file_path,
       symbol_name,
       symbol_kind,
       include_declaration = true,
     } = args as {
-      file_path: string;
-      symbol_name: string;
+      file?: string;
+      symbol?: string;
+      file_path?: string;
+      symbol_name?: string;
       symbol_kind?: string;
       include_declaration?: boolean;
     };
-    const absolutePath = resolvePath(file_path);
+    const selectedFile = file ?? file_path;
+    const selectedSymbol = symbol ?? symbol_name;
+    if (!selectedFile || !selectedSymbol) {
+      return errorResult(
+        'find_references requires file and symbol. Compatibility aliases: file_path and symbol_name.'
+      );
+    }
+    const absolutePath = resolvePath(selectedFile);
 
-    const result = await client.findSymbolsByName(absolutePath, symbol_name, symbol_kind);
+    const result = await client.findSymbolsByName(absolutePath, selectedSymbol, symbol_kind);
     const { matches: symbolMatches, warning } = result;
 
     if (symbolMatches.length === 0) {
       return textResult(
         withWarning(
           warning,
-          `No symbols found with name "${symbol_name}"${symbol_kind ? ` and kind "${symbol_kind}"` : ''} in ${file_path}. Please verify the symbol name and ensure the language server is properly configured.`
+          `No symbols found with name "${selectedSymbol}"${symbol_kind ? ` and kind "${symbol_kind}"` : ''} in ${selectedFile}. Please verify the symbol name and ensure the language server is properly configured.`
         )
       );
     }
@@ -235,7 +257,7 @@ export const findReferencesTool: ToolDefinition = {
           const references = await enrichReferences(locations, client, symbolsByFile);
           const locationResults = references.map(formatEnrichedReference).join('\n');
           results.push(
-            `Results for ${match.name} (${client.symbolKindToString(match.kind)}) at ${file_path}:${match.position.line + 1}:${match.position.character + 1}:\n${locationResults}`
+            `Results for ${match.name} (${client.symbolKindToString(match.kind)}) at ${selectedFile}:${match.position.line + 1}:${match.position.character + 1}:\n${locationResults}`
           );
           queries.push({
             symbol: {
@@ -277,6 +299,7 @@ export const findReferencesTool: ToolDefinition = {
 
 export const findImplementationTool: ToolDefinition = {
   name: 'find_implementation',
+  annotations: READ_ONLY_TOOL_ANNOTATIONS,
   description:
     'Find implementations of an interface or abstract method. Returns locations of all implementations.',
   inputSchema: {

@@ -1,8 +1,9 @@
 import { resolvePath, textResult } from './helpers.js';
-import type { ToolDefinition } from './registry.js';
+import { READ_ONLY_TOOL_ANNOTATIONS, type ToolDefinition } from './registry.js';
 
 export const getDiagnosticsTool: ToolDefinition = {
   name: 'get_diagnostics',
+  annotations: READ_ONLY_TOOL_ANNOTATIONS,
   description:
     'Get language diagnostics (errors, warnings, hints) for a file. Uses LSP textDocument/diagnostic to pull current diagnostics.',
   inputSchema: {

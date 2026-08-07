@@ -86,6 +86,9 @@ smallest enclosing symbol when document symbols are available. Call results
 preserve non-file targets such as symbols inside dependency JARs instead of
 failing the whole query.
 
+For `find_references`, use the compact arguments `file` and `symbol`.
+`file_path` and `symbol_name` remain accepted as compatibility aliases.
+
 ### `execute_command` (new in this fork)
 
 Execute any custom LSP command via `workspace/executeCommand`. This unlocks language-server-specific refactoring and code actions that go beyond standard LSP operations.

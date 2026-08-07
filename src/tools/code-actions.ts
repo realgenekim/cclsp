@@ -1,6 +1,6 @@
 import { applyWorkspaceEdit } from '../file-editor.js';
 import { resolvePath, textResult } from './helpers.js';
-import type { ToolDefinition } from './registry.js';
+import { READ_ONLY_TOOL_ANNOTATIONS, type ToolDefinition } from './registry.js';
 
 interface CodeAction {
   title: string;
@@ -81,6 +81,7 @@ function normalizeChanges(edit: CodeAction['edit']): Record<
 
 export const getCodeActionsTool: ToolDefinition = {
   name: 'get_code_actions',
+  annotations: READ_ONLY_TOOL_ANNOTATIONS,
   description:
     'Get available code actions at a position or range. Returns refactoring options, quick fixes, and other actions the LSP server can perform. Use this to discover what actions are available before applying one.',
   inputSchema: {

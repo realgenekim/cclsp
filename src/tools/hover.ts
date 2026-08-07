@@ -1,8 +1,9 @@
 import { resolvePath, textResult } from './helpers.js';
-import type { ToolDefinition } from './registry.js';
+import { READ_ONLY_TOOL_ANNOTATIONS, type ToolDefinition } from './registry.js';
 
 export const getHoverTool: ToolDefinition = {
   name: 'get_hover',
+  annotations: READ_ONLY_TOOL_ANNOTATIONS,
   description:
     'Get hover information (documentation, type info) for a symbol at a specific position in a file.',
   inputSchema: {
