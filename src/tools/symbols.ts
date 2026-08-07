@@ -1,6 +1,53 @@
 import { displayUri } from '../utils.js';
-import { resolvePath, structuredResult, textResult } from './helpers.js';
-import { READ_ONLY_TOOL_ANNOTATIONS, type ToolDefinition } from './registry.js';
+import { errorResult, resolvePath, structuredResult, textResult } from './helpers.js';
+import { READ_ONLY_TOOL_ANNOTATIONS, type ToolDefinition, type ToolResult } from './registry.js';
+
+const positionedSymbolInputSchema = {
+  type: 'object',
+  properties: {
+    file: {
+      type: 'string',
+      description: 'Path to the file',
+    },
+    file_path: {
+      type: 'string',
+      description: 'Compatibility alias for file',
+    },
+    line: {
+      type: 'number',
+      description: 'Line number (1-indexed)',
+    },
+    character: {
+      type: 'number',
+      description: 'Character position in the line (1-indexed)',
+    },
+  },
+  required: ['line', 'character'],
+  anyOf: [{ required: ['file'] }, { required: ['file_path'] }],
+};
+
+type PositionedSymbolArgs = {
+  file?: string;
+  file_path?: string;
+  line?: number;
+  character?: number;
+};
+
+function positionArguments(
+  args: Record<string, unknown>,
+  operation: string
+): { file: string; line: number; character: number } | { error: ToolResult } {
+  const { file, file_path, line, character } = args as PositionedSymbolArgs;
+  const selectedFile = file ?? file_path;
+  if (!selectedFile || !Number.isInteger(line) || !Number.isInteger(character)) {
+    return {
+      error: errorResult(
+        `${operation} requires file, line, and character. Compatibility alias: file_path.`
+      ),
+    };
+  }
+  return { file: selectedFile, line: line as number, character: character as number };
+}
 
 function semanticLocation(uri: string, line: number, character: number): Record<string, unknown> {
   const resolved = displayUri(uri);
@@ -64,31 +111,12 @@ export const prepareCallHierarchyTool: ToolDefinition = {
   annotations: READ_ONLY_TOOL_ANNOTATIONS,
   description:
     'Get call hierarchy item at a position. Use this to prepare for incoming_calls or outgoing_calls.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      file_path: {
-        type: 'string',
-        description: 'The path to the file',
-      },
-      line: {
-        type: 'number',
-        description: 'The line number (1-indexed)',
-      },
-      character: {
-        type: 'number',
-        description: 'The character position in the line (1-indexed)',
-      },
-    },
-    required: ['file_path', 'line', 'character'],
-  },
+  inputSchema: positionedSymbolInputSchema,
   handler: async (args, client) => {
-    const { file_path, line, character } = args as {
-      file_path: string;
-      line: number;
-      character: number;
-    };
-    const absolutePath = resolvePath(file_path);
+    const position = positionArguments(args, 'prepare_call_hierarchy');
+    if ('error' in position) return position.error;
+    const { file, line, character } = position;
+    const absolutePath = resolvePath(file);
 
     try {
       const items = await client.prepareCallHierarchy(absolutePath, {
@@ -97,7 +125,7 @@ export const prepareCallHierarchyTool: ToolDefinition = {
       });
 
       if (items.length === 0) {
-        return textResult(`No call hierarchy item found at ${file_path}:${line}:${character}`);
+        return textResult(`No call hierarchy item found at ${file}:${line}:${character}`);
       }
 
       const itemList = items.map((item) => {
@@ -107,7 +135,7 @@ export const prepareCallHierarchyTool: ToolDefinition = {
       });
 
       return textResult(
-        `Call hierarchy item(s) at ${file_path}:${line}:${character}:\n\n${itemList.join('\n')}`
+        `Call hierarchy item(s) at ${file}:${line}:${character}:\n\n${itemList.join('\n')}`
       );
     } catch (error) {
       return textResult(
@@ -122,31 +150,12 @@ export const getIncomingCallsTool: ToolDefinition = {
   annotations: READ_ONLY_TOOL_ANNOTATIONS,
   description:
     'Find all functions or methods that call the symbol at a position. This is a one-shot query; do not call prepare_call_hierarchy first. Returns compact text plus structured data.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      file_path: {
-        type: 'string',
-        description: 'The path to the file',
-      },
-      line: {
-        type: 'number',
-        description: 'The line number (1-indexed)',
-      },
-      character: {
-        type: 'number',
-        description: 'The character position in the line (1-indexed)',
-      },
-    },
-    required: ['file_path', 'line', 'character'],
-  },
+  inputSchema: positionedSymbolInputSchema,
   handler: async (args, client) => {
-    const { file_path, line, character } = args as {
-      file_path: string;
-      line: number;
-      character: number;
-    };
-    const absolutePath = resolvePath(file_path);
+    const position = positionArguments(args, 'get_incoming_calls');
+    if ('error' in position) return position.error;
+    const { file, line, character } = position;
+    const absolutePath = resolvePath(file);
 
     try {
       const items = await client.prepareCallHierarchy(absolutePath, {
@@ -155,7 +164,7 @@ export const getIncomingCallsTool: ToolDefinition = {
       });
 
       if (items.length === 0) {
-        return textResult(`No call hierarchy item found at ${file_path}:${line}:${character}`);
+        return textResult(`No call hierarchy item found at ${file}:${line}:${character}`);
       }
 
       const allCalls: Array<Record<string, unknown>> = [];
@@ -173,7 +182,7 @@ export const getIncomingCallsTool: ToolDefinition = {
 
       if (allCalls.length === 0) {
         return textResult(
-          `No incoming calls found for the function at ${file_path}:${line}:${character}`
+          `No incoming calls found for the function at ${file}:${line}:${character}`
         );
       }
 
@@ -201,31 +210,12 @@ export const getOutgoingCallsTool: ToolDefinition = {
   annotations: READ_ONLY_TOOL_ANNOTATIONS,
   description:
     'Find all functions or methods called by the symbol at a position. This is a one-shot query; do not call prepare_call_hierarchy first. Preserves external library targets and returns compact text plus structured data.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      file_path: {
-        type: 'string',
-        description: 'The path to the file',
-      },
-      line: {
-        type: 'number',
-        description: 'The line number (1-indexed)',
-      },
-      character: {
-        type: 'number',
-        description: 'The character position in the line (1-indexed)',
-      },
-    },
-    required: ['file_path', 'line', 'character'],
-  },
+  inputSchema: positionedSymbolInputSchema,
   handler: async (args, client) => {
-    const { file_path, line, character } = args as {
-      file_path: string;
-      line: number;
-      character: number;
-    };
-    const absolutePath = resolvePath(file_path);
+    const position = positionArguments(args, 'get_outgoing_calls');
+    if ('error' in position) return position.error;
+    const { file, line, character } = position;
+    const absolutePath = resolvePath(file);
 
     try {
       const items = await client.prepareCallHierarchy(absolutePath, {
@@ -234,7 +224,7 @@ export const getOutgoingCallsTool: ToolDefinition = {
       });
 
       if (items.length === 0) {
-        return textResult(`No call hierarchy item found at ${file_path}:${line}:${character}`);
+        return textResult(`No call hierarchy item found at ${file}:${line}:${character}`);
       }
 
       const allCalls: Array<Record<string, unknown>> = [];
@@ -252,7 +242,7 @@ export const getOutgoingCallsTool: ToolDefinition = {
 
       if (allCalls.length === 0) {
         return textResult(
-          `No outgoing calls found for the function at ${file_path}:${line}:${character}`
+          `No outgoing calls found for the function at ${file}:${line}:${character}`
         );
       }
 

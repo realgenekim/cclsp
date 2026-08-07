@@ -577,10 +577,14 @@ describe('MCP Tool Handlers', () => {
       ]);
 
       const result = await getOutgoingCallsTool.handler(
-        { file_path: SRC_TEST, line: 2, character: 6 },
+        { file: SRC_TEST, line: 2, character: 6 },
         asClient(mockClient)
       );
 
+      expect(mockClient.prepareCallHierarchy).toHaveBeenCalledWith(resolve(SRC_TEST), {
+        line: 1,
+        character: 5,
+      });
       expect(result.content[0]?.text).toContain(`${SRC_OTHER}:2:6`);
       expect(result.content[0]?.text).toContain('jar:file:///tmp/library.jar!/core.clj:2:6');
       expect(result.structuredContent).toMatchObject({
@@ -593,6 +597,33 @@ describe('MCP Tool Handlers', () => {
           { name: 'library-call', scheme: 'jar' },
         ],
       });
+    });
+
+    it('keeps file_path as a compatibility alias', async () => {
+      mockClient.prepareCallHierarchy.mockResolvedValue([]);
+
+      await getOutgoingCallsTool.handler(
+        { file_path: SRC_TEST, line: 2, character: 6 },
+        asClient(mockClient)
+      );
+
+      expect(mockClient.prepareCallHierarchy).toHaveBeenCalledWith(resolve(SRC_TEST), {
+        line: 1,
+        character: 5,
+      });
+    });
+
+    it('returns a stable diagnostic for an incomplete position', async () => {
+      const result = await getOutgoingCallsTool.handler(
+        { line: 2, character: 6 },
+        asClient(mockClient)
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toBe(
+        'get_outgoing_calls requires file, line, and character. Compatibility alias: file_path.'
+      );
+      expect(mockClient.prepareCallHierarchy).not.toHaveBeenCalled();
     });
   });
 

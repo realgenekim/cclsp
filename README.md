@@ -88,6 +88,8 @@ failing the whole query.
 
 For `find_references`, use the compact arguments `file` and `symbol`.
 `file_path` and `symbol_name` remain accepted as compatibility aliases.
+Position-based call-hierarchy tools likewise prefer `file`; `file_path`
+remains accepted.
 
 ### `execute_command` (new in this fork)
 
