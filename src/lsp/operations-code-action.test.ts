@@ -15,6 +15,7 @@ function createMockServerState(
   }>
 ): ServerState {
   const sendRequest = overrides?.sendRequest ?? jest.fn().mockResolvedValue([]);
+  const adapterTimeout = overrides?.adapterTimeout;
   return {
     process: {} as any,
     transport: {
@@ -39,9 +40,7 @@ function createMockServerState(
     },
     defaultTimeout: overrides?.defaultTimeout ?? 30000,
     adapter:
-      overrides?.adapterTimeout !== undefined
-        ? { name: 'test', getTimeout: () => overrides.adapterTimeout! }
-        : undefined,
+      adapterTimeout !== undefined ? { name: 'test', getTimeout: () => adapterTimeout } : undefined,
   } as unknown as ServerState;
 }
 
