@@ -1,19 +1,10 @@
 #!/usr/bin/env node
 
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { startHttpServer } from './src/http-server.js';
 import { logger } from './src/logger.js';
 import { LSPClient } from './src/lsp-client.js';
-import { codeActionTools } from './src/tools/code-actions.js';
-import { diagnosticsTools } from './src/tools/diagnostics.js';
-import { executeCommandTools } from './src/tools/execute-command.js';
-import { hoverTools } from './src/tools/hover.js';
-import { navigationTools } from './src/tools/navigation.js';
-import { refactoringTools } from './src/tools/refactoring.js';
-import { registerTools } from './src/tools/registry.js';
-import { serverTools } from './src/tools/server.js';
-import { symbolTools } from './src/tools/symbols.js';
-import { VERSION } from './src/version.js';
+import { createMcpServer } from './src/mcp-server.js';
 
 // Handle subcommands
 const args = process.argv.slice(2);
@@ -24,56 +15,49 @@ if (args.length > 0) {
     const { main } = await import('./src/setup.js');
     await main();
     process.exit(0);
-  } else {
+  } else if (subcommand !== 'serve-http') {
     console.error(`Unknown subcommand: ${subcommand}`);
     console.error('Available subcommands:');
     console.error('  setup    Configure cclsp for your project');
+    console.error('  serve-http [--host 127.0.0.1] [--port 7890]');
     console.error('');
     console.error('Run without arguments to start the MCP server.');
     process.exit(1);
   }
 }
 
-const lspClient = new LSPClient();
-
-const server = new Server(
-  {
-    name: 'cclsp',
-    version: VERSION,
-  },
-  {
-    capabilities: {
-      tools: {},
-    },
-  }
-);
-
-const allTools = [
-  ...navigationTools,
-  ...refactoringTools,
-  ...diagnosticsTools,
-  ...hoverTools,
-  ...symbolTools,
-  ...serverTools,
-  ...executeCommandTools,
-  ...codeActionTools,
-];
-
-registerTools(server, allTools, lspClient);
-
-process.on('SIGINT', () => {
-  lspClient.dispose();
-  process.exit(0);
-});
-
-process.on('SIGTERM', () => {
-  lspClient.dispose();
-  process.exit(0);
-});
-
 async function main() {
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+  if (args[0] === 'serve-http') {
+    const option = (name: string, fallback: string) => {
+      const index = args.indexOf(name);
+      return index >= 0 ? (args[index + 1] ?? fallback) : fallback;
+    };
+    const runtime = await startHttpServer({
+      host: option('--host', '127.0.0.1'),
+      port: Number.parseInt(option('--port', '7890'), 10),
+    });
+    logger.info(`CCLSP Server running at ${runtime.mcpUrl}\n`);
+    const stop = async () => {
+      await runtime.close();
+      process.exit(0);
+    };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+    return;
+  }
+
+  const lspClient = new LSPClient();
+  const server = createMcpServer(lspClient);
+  process.on('SIGINT', () => {
+    lspClient.dispose();
+    process.exit(0);
+  });
+  process.on('SIGTERM', () => {
+    lspClient.dispose();
+    process.exit(0);
+  });
+
+  await server.connect(new StdioServerTransport());
   logger.info('CCLSP Server running on stdio\n');
 
   // Preload LSP servers for file types found in the project
@@ -86,6 +70,5 @@ async function main() {
 
 main().catch((error) => {
   logger.error(`Server error: ${error}\n`);
-  lspClient.dispose();
   process.exit(1);
 });

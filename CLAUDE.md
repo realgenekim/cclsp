@@ -9,11 +9,11 @@ cclsp is an MCP (Model Context Protocol) server that bridges Language Server Pro
 ## Development Commands
 
 ```bash
-# Install dependencies
-bun install
+# Install pinned dependencies, including repo-local Bun
+make setup
 
-# Development with hot reload
-bun run dev
+# Stable loopback MCP with restart-on-save TypeScript
+make dev-http CCLSP_CONFIG_PATH=/absolute/project/cclsp.json
 
 # Build for production
 bun run build
@@ -46,6 +46,9 @@ npm run prepublishOnly  # build + test + typecheck
 
 - Entry point that implements MCP protocol
 - Exposes LSP tools including `find_definition`, `find_references`, `rename_symbol`, `get_code_actions`, `apply_code_action`, and more
+- Exposes `resolve_var_surface` as the one-call semantic handoff for a fully
+  qualified Clojure Var. It returns one exact definition and owner-enriched
+  references. It does not edit source.
 - Handles MCP client requests and delegates to LSP layer
 - Includes subcommand handling for `cclsp setup`
 
@@ -152,7 +155,7 @@ The project uses Biome for linting and formatting:
 Run quality checks before committing:
 
 ```bash
-bun run lint:fix && bun run format && bun run typecheck && bun run test
+npm run lint:fix && npm run format && npm run typecheck && npm test
 ```
 
 ## LSP Protocol Details

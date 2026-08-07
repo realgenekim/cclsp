@@ -1,5 +1,6 @@
 import { displayUri } from '../utils.js';
 import { errorResult, resolvePath, structuredResult, textResult } from './helpers.js';
+import { enrichReferences } from './navigation.js';
 import { READ_ONLY_TOOL_ANNOTATIONS, type ToolDefinition, type ToolResult } from './registry.js';
 
 const positionedSymbolInputSchema = {
@@ -265,9 +266,131 @@ export const getOutgoingCallsTool: ToolDefinition = {
   },
 };
 
+export const resolveVarSurfaceTool: ToolDefinition = {
+  name: 'resolve_var_surface',
+  annotations: READ_ONLY_TOOL_ANNOTATIONS,
+  description:
+    'Resolve one fully qualified Clojure Var to its exact definition and all language-server references. Returns owner-enriched structured locations for downstream structural tools.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      var: {
+        type: 'string',
+        description: 'Fully qualified Clojure Var, for example clj-surgeon.core/-main',
+      },
+      include_declaration: {
+        type: 'boolean',
+        description: 'Whether references include the declaration',
+        default: true,
+      },
+    },
+    required: ['var'],
+  },
+  handler: async (args, client) => {
+    const { var: qualifiedVar, include_declaration = true } = args as {
+      var?: string;
+      include_declaration?: boolean;
+    };
+    if (!qualifiedVar || !qualifiedVar.includes('/')) {
+      return errorResult(
+        'resolve_var_surface requires a fully qualified Clojure Var: namespace/name'
+      );
+    }
+
+    const namespaceName = qualifiedVar.slice(0, qualifiedVar.lastIndexOf('/'));
+    const namespaceSuffix = namespaceName.replaceAll('-', '_').replaceAll('.', '/');
+    const symbolName = qualifiedVar.slice(qualifiedVar.lastIndexOf('/') + 1);
+    const symbols = await client.workspaceSymbol(symbolName);
+    const exact = symbols.filter((symbol) => {
+      const candidate = symbol.name.includes('/')
+        ? symbol.name
+        : symbol.containerName
+          ? `${symbol.containerName}/${symbol.name}`
+          : symbol.name;
+      const filePath = displayUri(symbol.location.uri).filePath?.replaceAll('\\', '/');
+      const namespaceFile = filePath
+        ? ['.clj', '.cljs', '.cljc'].some((extension) =>
+            filePath.endsWith(`/${namespaceSuffix}${extension}`)
+          )
+        : false;
+      return candidate === qualifiedVar || (symbol.name === symbolName && namespaceFile);
+    });
+
+    if (exact.length !== 1) {
+      return errorResult(
+        `resolve_var_surface expected exactly one workspace symbol for ${qualifiedVar}; found ${exact.length}`
+      );
+    }
+
+    const [definitionSymbol] = exact;
+    if (!definitionSymbol) {
+      return errorResult(`resolve_var_surface could not resolve ${qualifiedVar}`);
+    }
+    const workspaceLocation = semanticLocation(
+      definitionSymbol.location.uri,
+      definitionSymbol.location.range.start.line,
+      definitionSymbol.location.range.start.character
+    );
+    const definitionFile = workspaceLocation.file_path;
+    if (typeof definitionFile !== 'string') {
+      return errorResult(
+        `resolve_var_surface cannot read non-file definition ${definitionSymbol.location.uri}`
+      );
+    }
+
+    const documentMatches = await client.findSymbolsByName(definitionFile, symbolName);
+    const exactDocumentMatches = documentMatches.matches.filter(
+      (match) => match.name === symbolName
+    );
+    if (exactDocumentMatches.length !== 1) {
+      return errorResult(
+        `resolve_var_surface expected one document symbol for ${qualifiedVar}; found ${exactDocumentMatches.length}`
+      );
+    }
+    const [documentSymbol] = exactDocumentMatches;
+    if (!documentSymbol) {
+      return errorResult(`resolve_var_surface could not position ${qualifiedVar}`);
+    }
+    const definitionLocation = semanticLocation(
+      definitionSymbol.location.uri,
+      documentSymbol.position.line,
+      documentSymbol.position.character
+    );
+
+    const locations = await client.findReferences(
+      definitionFile,
+      documentSymbol.position,
+      include_declaration
+    );
+    const references = await enrichReferences(locations, client, new Map());
+    const definition = {
+      name: definitionSymbol.name,
+      qualified_var: qualifiedVar,
+      kind: client.symbolKindToString(documentSymbol.kind),
+      container: definitionSymbol.containerName,
+      ...definitionLocation,
+    };
+
+    return structuredResult(
+      `Resolved ${qualifiedVar}: ${formatSemanticLocation(definition)}; ${references.length} reference(s).`,
+      {
+        version: 1,
+        operation: 'resolve_var_surface',
+        status: 'ok',
+        authority: 'language-server',
+        include_declaration,
+        definition,
+        reference_count: references.length,
+        references,
+      }
+    );
+  },
+};
+
 export const symbolTools: ToolDefinition[] = [
   findWorkspaceSymbolsTool,
   prepareCallHierarchyTool,
   getIncomingCallsTool,
   getOutgoingCallsTool,
+  resolveVarSurfaceTool,
 ];

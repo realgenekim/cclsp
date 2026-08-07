@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import type { LSPClient } from './lsp-client.js';
 import { findDefinitionTool, findReferencesTool } from './tools/navigation.js';
 import { renameSymbolTool } from './tools/refactoring.js';
-import { getOutgoingCallsTool } from './tools/symbols.js';
+import { getOutgoingCallsTool, resolveVarSurfaceTool } from './tools/symbols.js';
 import { pathToUri, uriToPath } from './utils.js';
 
 // Platform-neutral absolute paths for test fixtures
@@ -23,6 +23,7 @@ type MockLSPClient = {
   renameSymbol: ReturnType<typeof jest.fn>;
   symbolKindToString: ReturnType<typeof jest.fn>;
   syncFileContent: ReturnType<typeof jest.fn>;
+  workspaceSymbol: ReturnType<typeof jest.fn>;
 };
 
 function createMockClient(): MockLSPClient {
@@ -44,6 +45,7 @@ function createMockClient(): MockLSPClient {
       return kindMap[kind] || 'unknown';
     }),
     syncFileContent: jest.fn().mockResolvedValue(undefined),
+    workspaceSymbol: jest.fn(),
   };
 }
 
@@ -56,6 +58,133 @@ describe('MCP Tool Handlers', () => {
 
   beforeEach(() => {
     mockClient = createMockClient();
+  });
+
+  describe('resolve_var_surface', () => {
+    it('resolves one fully qualified Var directly to owner-enriched references', async () => {
+      mockClient.workspaceSymbol.mockResolvedValue([
+        {
+          name: 'target',
+          containerName: 'sample.core',
+          kind: 12,
+          location: {
+            uri: pathToUri(SRC_IMPL),
+            range: {
+              start: { line: 4, character: 6 },
+              end: { line: 4, character: 12 },
+            },
+          },
+        },
+      ]);
+      mockClient.findSymbolsByName.mockResolvedValue({
+        matches: [
+          {
+            name: 'target',
+            kind: 12,
+            position: { line: 4, character: 6 },
+            range: { start: { line: 4, character: 0 }, end: { line: 6, character: 1 } },
+          },
+        ],
+      });
+      mockClient.findReferences.mockResolvedValue([
+        {
+          uri: pathToUri(SRC_OTHER),
+          range: {
+            start: { line: 9, character: 3 },
+            end: { line: 9, character: 9 },
+          },
+        },
+      ]);
+      mockClient.documentSymbols.mockResolvedValue([
+        {
+          name: 'caller',
+          kind: 12,
+          range: {
+            start: { line: 7, character: 0 },
+            end: { line: 12, character: 20 },
+          },
+          selectionRange: {
+            start: { line: 7, character: 6 },
+            end: { line: 7, character: 12 },
+          },
+        },
+      ]);
+
+      const result = await resolveVarSurfaceTool.handler(
+        { var: 'sample.core/target' },
+        asClient(mockClient)
+      );
+
+      expect(mockClient.workspaceSymbol).toHaveBeenCalledWith('target');
+      expect(mockClient.findReferences).toHaveBeenCalledWith(
+        SRC_IMPL,
+        { line: 4, character: 6 },
+        true
+      );
+      expect(result.structuredContent).toMatchObject({
+        operation: 'resolve_var_surface',
+        definition: { qualified_var: 'sample.core/target', file_path: SRC_IMPL },
+        reference_count: 1,
+        references: [{ owner_status: 'found', owner: { name: 'caller' } }],
+      });
+    });
+
+    it('refuses an ambiguous fully qualified Var instead of guessing', async () => {
+      const symbol = {
+        name: 'target',
+        containerName: 'sample.core',
+        kind: 12,
+        location: {
+          uri: pathToUri(SRC_IMPL),
+          range: { start: { line: 4, character: 6 }, end: { line: 4, character: 12 } },
+        },
+      };
+      mockClient.workspaceSymbol.mockResolvedValue([symbol, symbol]);
+
+      const result = await resolveVarSurfaceTool.handler(
+        { var: 'sample.core/target' },
+        asClient(mockClient)
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain('expected exactly one');
+      expect(mockClient.findReferences).not.toHaveBeenCalled();
+    });
+
+    it('uses the Clojure namespace file convention when LSP omits containerName', async () => {
+      const clojureFile = join(tmpdir(), 'src', 'sample', 'my_core.clj');
+      mockClient.workspaceSymbol.mockResolvedValue([
+        {
+          name: 'target',
+          kind: 12,
+          location: {
+            uri: pathToUri(clojureFile),
+            range: { start: { line: 2, character: 6 }, end: { line: 2, character: 12 } },
+          },
+        },
+      ]);
+      mockClient.findSymbolsByName.mockResolvedValue({
+        matches: [
+          {
+            name: 'target',
+            kind: 12,
+            position: { line: 2, character: 6 },
+            range: { start: { line: 2, character: 0 }, end: { line: 4, character: 1 } },
+          },
+        ],
+      });
+      mockClient.findReferences.mockResolvedValue([]);
+
+      const result = await resolveVarSurfaceTool.handler(
+        { var: 'sample.my-core/target' },
+        asClient(mockClient)
+      );
+
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        definition: { qualified_var: 'sample.my-core/target', file_path: clojureFile },
+      });
+    });
   });
 
   describe('find_definition', () => {

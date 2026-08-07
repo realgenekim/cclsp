@@ -67,6 +67,7 @@ First run takes ~10-30s for the LSP server to index (cached after that).
 |---|---|
 | `find_definition` | Jump to where a symbol is defined |
 | `find_references` | Find all usages, with enclosing symbols and structured locations |
+| `resolve_var_surface` | Resolve one fully qualified Clojure Var to its definition and owner-enriched references |
 | `find_workspace_symbols` | Search symbols by name pattern |
 | `get_hover` | Type info + docstrings |
 | `get_diagnostics` | Errors/warnings for a file |
@@ -90,6 +91,12 @@ For `find_references`, use the compact arguments `file` and `symbol`.
 `file_path` and `symbol_name` remain accepted as compatibility aliases.
 Position-based call-hierarchy tools likewise prefer `file`; `file_path`
 remains accepted.
+
+Use `resolve_var_surface` when a downstream structural tool needs the complete
+semantic surface for one Clojure Var. Supply `var` as `namespace/name`. The
+operation refuses zero or multiple workspace definitions instead of guessing.
+Its compact text is for transcripts. Its structured result is the handoff to a
+lossless source tool such as clj-surgeon.
 
 ### `execute_command` (new in this fork)
 
@@ -224,13 +231,16 @@ npx @dazld/cclsp setup --user # user-level config
 ## Development
 
 ```bash
-bun install
-bun run dev          # dev with hot reload
-bun run test         # run tests
-bun run lint         # check code style
-bun run typecheck    # TypeScript check
-bun run build        # build for production
+make setup       # pinned repo-local Bun; no global Bun required
+make check       # lint, typecheck, and the complete unit suite
+make dev-http    # restart-on-save MCP at http://127.0.0.1:7890/mcp
+make status      # loopback health proof
 ```
+
+`make dev-http CCLSP_CONFIG_PATH=/absolute/project/cclsp.json` keeps one
+loopback Streamable HTTP entrance stable while TypeScript changes reload. The
+MCP client reconnects after a reload; the coding-agent process does not need to
+restart. Use the ordinary no-argument command for the original stdio MCP.
 
 ## Credits
 

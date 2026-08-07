@@ -13,7 +13,7 @@ import {
 import { READ_ONLY_TOOL_ANNOTATIONS, type ToolDefinition } from './registry.js';
 import { enclosingSymbolAt } from './semantic-locations.js';
 
-type EnrichedReference = {
+export type EnrichedReference = {
   uri: string;
   file_path?: string;
   scheme: string;
@@ -28,7 +28,7 @@ type EnrichedReference = {
   };
 };
 
-async function enrichReferences(
+export async function enrichReferences(
   locations: Location[],
   client: LSPClient,
   symbolsByFile: Map<string, Promise<DocumentSymbol[] | SymbolInformation[] | undefined>>
