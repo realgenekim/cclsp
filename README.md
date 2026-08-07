@@ -66,19 +66,25 @@ First run takes ~10-30s for the LSP server to index (cached after that).
 | Tool | What it does |
 |---|---|
 | `find_definition` | Jump to where a symbol is defined |
-| `find_references` | Find all usages across workspace |
+| `find_references` | Find all usages, with enclosing symbols and structured locations |
 | `find_workspace_symbols` | Search symbols by name pattern |
 | `get_hover` | Type info + docstrings |
 | `get_diagnostics` | Errors/warnings for a file |
 | `find_implementation` | Find interface implementations |
 | `prepare_call_hierarchy` | Set up call hierarchy queries |
-| `get_incoming_calls` | Who calls this function? |
-| `get_outgoing_calls` | What does this function call? |
+| `get_incoming_calls` | Who calls this function? One-shot; no prepare call required |
+| `get_outgoing_calls` | What does this function call? Includes external library targets |
 | `rename_symbol` | Rename across entire workspace |
 | `rename_symbol_strict` | Rename at exact position |
 | `get_code_actions` | List available code actions at a position/range |
 | `apply_code_action` | Apply a code action by title |
 | `restart_server` | Restart LSP if it gets stuck |
+
+`find_references`, `get_incoming_calls`, and `get_outgoing_calls` return compact
+text for people and structured content for agents. Reference results name the
+smallest enclosing symbol when document symbols are available. Call results
+preserve non-file targets such as symbols inside dependency JARs instead of
+failing the whole query.
 
 ### `execute_command` (new in this fork)
 

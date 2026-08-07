@@ -23,6 +23,16 @@ export function textResult(text: string): ToolResult {
   };
 }
 
+export function structuredResult(
+  text: string,
+  structuredContent: Record<string, unknown>
+): ToolResult {
+  return {
+    content: [{ type: 'text', text }],
+    structuredContent,
+  };
+}
+
 export function withWarning(warning: string | undefined, text: string): string {
   return warning ? `${warning}\n\n${text}` : text;
 }

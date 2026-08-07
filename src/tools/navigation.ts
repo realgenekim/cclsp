@@ -1,7 +1,88 @@
 import { logger } from '../logger.js';
 import type { LSPClient } from '../lsp-client.js';
-import { formatLocations, resolvePath, textResult, withWarning } from './helpers.js';
+import type { DocumentSymbol, Location, SymbolInformation } from '../types.js';
+import { displayUri } from '../utils.js';
+import {
+  formatLocations,
+  resolvePath,
+  structuredResult,
+  textResult,
+  withWarning,
+} from './helpers.js';
 import type { ToolDefinition } from './registry.js';
+import { enclosingSymbolAt } from './semantic-locations.js';
+
+type EnrichedReference = {
+  uri: string;
+  file_path?: string;
+  scheme: string;
+  line: number;
+  character: number;
+  owner_status: 'found' | 'none' | 'unavailable';
+  owner?: {
+    name: string;
+    kind: string;
+    start_line: number;
+    end_line: number;
+  };
+};
+
+async function enrichReferences(
+  locations: Location[],
+  client: LSPClient,
+  symbolsByFile: Map<string, Promise<DocumentSymbol[] | SymbolInformation[] | undefined>>
+): Promise<EnrichedReference[]> {
+  return Promise.all(
+    locations.map(async (location) => {
+      const resolved = displayUri(location.uri);
+      const base = {
+        uri: location.uri,
+        ...(resolved.filePath ? { file_path: resolved.filePath } : {}),
+        scheme: resolved.scheme,
+        line: location.range.start.line + 1,
+        character: location.range.start.character + 1,
+      };
+
+      if (!resolved.filePath) {
+        return { ...base, owner_status: 'unavailable' as const };
+      }
+
+      let symbolsPromise = symbolsByFile.get(resolved.filePath);
+      if (!symbolsPromise) {
+        symbolsPromise = client.documentSymbols(resolved.filePath).catch(() => undefined);
+        symbolsByFile.set(resolved.filePath, symbolsPromise);
+      }
+      const symbols = await symbolsPromise;
+      if (!symbols) {
+        return { ...base, owner_status: 'unavailable' as const };
+      }
+
+      const owner = enclosingSymbolAt(symbols, location.range.start);
+      if (!owner) {
+        return { ...base, owner_status: 'none' as const };
+      }
+
+      return {
+        ...base,
+        owner_status: 'found' as const,
+        owner: {
+          name: owner.name,
+          kind: client.symbolKindToString(owner.kind),
+          start_line: owner.range.start.line + 1,
+          end_line: owner.range.end.line + 1,
+        },
+      };
+    })
+  );
+}
+
+function formatEnrichedReference(reference: EnrichedReference): string {
+  const location = reference.file_path ?? reference.uri;
+  const owner = reference.owner
+    ? ` — ${reference.owner.name} (${reference.owner.kind})`
+    : ` — owner ${reference.owner_status}`;
+  return `${location}:${reference.line}:${reference.character}${owner}`;
+}
 
 export const findDefinitionTool: ToolDefinition = {
   name: 'find_definition',
@@ -86,7 +167,7 @@ export const findDefinitionTool: ToolDefinition = {
 export const findReferencesTool: ToolDefinition = {
   name: 'find_references',
   description:
-    'Find all references to a symbol across the entire workspace. Returns references for all matching symbols.',
+    'Find all references to a symbol across the workspace. Each result includes its enclosing symbol when the language server provides document symbols. Returns compact text plus structured data.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -136,7 +217,12 @@ export const findReferencesTool: ToolDefinition = {
       );
     }
 
-    const results = [];
+    const results: string[] = [];
+    const queries: Array<Record<string, unknown>> = [];
+    const symbolsByFile = new Map<
+      string,
+      Promise<DocumentSymbol[] | SymbolInformation[] | undefined>
+    >();
     for (const match of symbolMatches) {
       try {
         const locations = await client.findReferences(
@@ -146,10 +232,22 @@ export const findReferencesTool: ToolDefinition = {
         );
 
         if (locations.length > 0) {
-          const locationResults = formatLocations(locations);
+          const references = await enrichReferences(locations, client, symbolsByFile);
+          const locationResults = references.map(formatEnrichedReference).join('\n');
           results.push(
             `Results for ${match.name} (${client.symbolKindToString(match.kind)}) at ${file_path}:${match.position.line + 1}:${match.position.character + 1}:\n${locationResults}`
           );
+          queries.push({
+            symbol: {
+              name: match.name,
+              kind: client.symbolKindToString(match.kind),
+              file_path: absolutePath,
+              line: match.position.line + 1,
+              character: match.position.character + 1,
+            },
+            reference_count: references.length,
+            references,
+          });
         }
       } catch (_error) {
         // Continue trying other symbols if one fails
@@ -165,7 +263,15 @@ export const findReferencesTool: ToolDefinition = {
       );
     }
 
-    return textResult(withWarning(warning, results.join('\n\n')));
+    return structuredResult(withWarning(warning, results.join('\n\n')), {
+      version: 1,
+      operation: 'find_references',
+      status: 'ok',
+      authority: 'language-server',
+      include_declaration,
+      ...(warning ? { warning } : {}),
+      queries,
+    });
   },
 };
 

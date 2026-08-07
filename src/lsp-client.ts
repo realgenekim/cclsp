@@ -12,6 +12,7 @@ import {
   findReferences as opsFindReferences,
   findSymbolsByName as opsFindSymbolsByName,
   getDiagnostics as opsGetDiagnostics,
+  getDocumentSymbols as opsGetDocumentSymbols,
   hover as opsHover,
   incomingCalls as opsIncomingCalls,
   outgoingCalls as opsOutgoingCalls,
@@ -27,6 +28,7 @@ import type {
   CallHierarchyOutgoingCall,
   Config,
   Diagnostic,
+  DocumentSymbol,
   LSPServerConfig,
   Location,
   Position,
@@ -254,6 +256,11 @@ export class LSPClient {
   ): Promise<Location[]> {
     const serverState = await this.getServer(filePath);
     return opsFindReferences(serverState, filePath, position, includeDeclaration);
+  }
+
+  async documentSymbols(filePath: string): Promise<DocumentSymbol[] | SymbolInformation[]> {
+    const serverState = await this.getServer(filePath);
+    return opsGetDocumentSymbols(serverState, filePath);
   }
 
   async renameSymbol(

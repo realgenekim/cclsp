@@ -11,6 +11,7 @@ export interface ToolDefinition {
 
 export type ToolResult = {
   content: Array<{ type: 'text'; text: string }>;
+  structuredContent?: Record<string, unknown>;
   isError?: boolean;
 };
 

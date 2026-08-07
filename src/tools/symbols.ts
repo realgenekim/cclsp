@@ -1,6 +1,21 @@
-import { uriToPath } from '../utils.js';
-import { resolvePath, textResult } from './helpers.js';
+import { displayUri } from '../utils.js';
+import { resolvePath, structuredResult, textResult } from './helpers.js';
 import type { ToolDefinition } from './registry.js';
+
+function semanticLocation(uri: string, line: number, character: number): Record<string, unknown> {
+  const resolved = displayUri(uri);
+  return {
+    uri,
+    ...(resolved.filePath ? { file_path: resolved.filePath } : {}),
+    scheme: resolved.scheme,
+    line: line + 1,
+    character: character + 1,
+  };
+}
+
+function formatSemanticLocation(location: Record<string, unknown>): string {
+  return `${location.file_path ?? location.uri}:${location.line}:${location.character}`;
+}
 
 export const findWorkspaceSymbolsTool: ToolDefinition = {
   name: 'find_workspace_symbols',
@@ -27,9 +42,9 @@ export const findWorkspaceSymbolsTool: ToolDefinition = {
       }
 
       const symbolList = symbols.map((sym) => {
-        const filePath = uriToPath(sym.location.uri);
         const { start } = sym.location.range;
-        return `• ${sym.name} (${client.symbolKindToString(sym.kind)}) at ${filePath}:${start.line + 1}:${start.character + 1}`;
+        const location = semanticLocation(sym.location.uri, start.line, start.character);
+        return `• ${sym.name} (${client.symbolKindToString(sym.kind)}) at ${formatSemanticLocation(location)}`;
       });
 
       return textResult(
@@ -84,9 +99,9 @@ export const prepareCallHierarchyTool: ToolDefinition = {
       }
 
       const itemList = items.map((item) => {
-        const filePath = uriToPath(item.uri);
         const { start } = item.selectionRange;
-        return `• ${item.name} (${client.symbolKindToString(item.kind)}) at ${filePath}:${start.line + 1}:${start.character + 1}${item.detail ? ` - ${item.detail}` : ''}`;
+        const location = semanticLocation(item.uri, start.line, start.character);
+        return `• ${item.name} (${client.symbolKindToString(item.kind)}) at ${formatSemanticLocation(location)}${item.detail ? ` - ${item.detail}` : ''}`;
       });
 
       return textResult(
@@ -103,7 +118,7 @@ export const prepareCallHierarchyTool: ToolDefinition = {
 export const getIncomingCallsTool: ToolDefinition = {
   name: 'get_incoming_calls',
   description:
-    'Find all functions/methods that call the function at a position. Requires prepare_call_hierarchy first.',
+    'Find all functions or methods that call the symbol at a position. This is a one-shot query; do not call prepare_call_hierarchy first. Returns compact text plus structured data.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -140,15 +155,16 @@ export const getIncomingCallsTool: ToolDefinition = {
         return textResult(`No call hierarchy item found at ${file_path}:${line}:${character}`);
       }
 
-      const allCalls = [];
+      const allCalls: Array<Record<string, unknown>> = [];
       for (const item of items) {
         const calls = await client.incomingCalls(item);
         for (const call of calls) {
-          const filePath = uriToPath(call.from.uri);
           const { start } = call.from.selectionRange;
-          allCalls.push(
-            `• ${call.from.name} (${client.symbolKindToString(call.from.kind)}) at ${filePath}:${start.line + 1}:${start.character + 1}`
-          );
+          allCalls.push({
+            name: call.from.name,
+            kind: client.symbolKindToString(call.from.kind),
+            ...semanticLocation(call.from.uri, start.line, start.character),
+          });
         }
       }
 
@@ -158,7 +174,17 @@ export const getIncomingCallsTool: ToolDefinition = {
         );
       }
 
-      return textResult(`Found ${allCalls.length} incoming call(s):\n\n${allCalls.join('\n')}`);
+      const lines = allCalls.map(
+        (call) => `• ${call.name} (${call.kind}) at ${formatSemanticLocation(call)}`
+      );
+      return structuredResult(`Found ${allCalls.length} incoming call(s):\n\n${lines.join('\n')}`, {
+        version: 1,
+        operation: 'get_incoming_calls',
+        status: 'ok',
+        authority: 'language-server',
+        call_count: allCalls.length,
+        calls: allCalls,
+      });
     } catch (error) {
       return textResult(
         `Error finding incoming calls: ${error instanceof Error ? error.message : String(error)}`
@@ -170,7 +196,7 @@ export const getIncomingCallsTool: ToolDefinition = {
 export const getOutgoingCallsTool: ToolDefinition = {
   name: 'get_outgoing_calls',
   description:
-    'Find all functions/methods called by the function at a position. Requires prepare_call_hierarchy first.',
+    'Find all functions or methods called by the symbol at a position. This is a one-shot query; do not call prepare_call_hierarchy first. Preserves external library targets and returns compact text plus structured data.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -207,15 +233,16 @@ export const getOutgoingCallsTool: ToolDefinition = {
         return textResult(`No call hierarchy item found at ${file_path}:${line}:${character}`);
       }
 
-      const allCalls = [];
+      const allCalls: Array<Record<string, unknown>> = [];
       for (const item of items) {
         const calls = await client.outgoingCalls(item);
         for (const call of calls) {
-          const filePath = uriToPath(call.to.uri);
           const { start } = call.to.selectionRange;
-          allCalls.push(
-            `• ${call.to.name} (${client.symbolKindToString(call.to.kind)}) at ${filePath}:${start.line + 1}:${start.character + 1}`
-          );
+          allCalls.push({
+            name: call.to.name,
+            kind: client.symbolKindToString(call.to.kind),
+            ...semanticLocation(call.to.uri, start.line, start.character),
+          });
         }
       }
 
@@ -225,7 +252,17 @@ export const getOutgoingCallsTool: ToolDefinition = {
         );
       }
 
-      return textResult(`Found ${allCalls.length} outgoing call(s):\n\n${allCalls.join('\n')}`);
+      const lines = allCalls.map(
+        (call) => `• ${call.name} (${call.kind}) at ${formatSemanticLocation(call)}`
+      );
+      return structuredResult(`Found ${allCalls.length} outgoing call(s):\n\n${lines.join('\n')}`, {
+        version: 1,
+        operation: 'get_outgoing_calls',
+        status: 'ok',
+        authority: 'language-server',
+        call_count: allCalls.length,
+        calls: allCalls,
+      });
     } catch (error) {
       return textResult(
         `Error finding outgoing calls: ${error instanceof Error ? error.message : String(error)}`

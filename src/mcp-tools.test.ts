@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import type { LSPClient } from './lsp-client.js';
 import { findDefinitionTool, findReferencesTool } from './tools/navigation.js';
 import { renameSymbolTool } from './tools/refactoring.js';
+import { getOutgoingCallsTool } from './tools/symbols.js';
 import { pathToUri, uriToPath } from './utils.js';
 
 // Platform-neutral absolute paths for test fixtures
@@ -16,6 +17,9 @@ type MockLSPClient = {
   findSymbolsByName: ReturnType<typeof jest.fn>;
   findDefinition: ReturnType<typeof jest.fn>;
   findReferences: ReturnType<typeof jest.fn>;
+  documentSymbols: ReturnType<typeof jest.fn>;
+  prepareCallHierarchy: ReturnType<typeof jest.fn>;
+  outgoingCalls: ReturnType<typeof jest.fn>;
   renameSymbol: ReturnType<typeof jest.fn>;
   symbolKindToString: ReturnType<typeof jest.fn>;
   syncFileContent: ReturnType<typeof jest.fn>;
@@ -26,6 +30,9 @@ function createMockClient(): MockLSPClient {
     findSymbolsByName: jest.fn(),
     findDefinition: jest.fn(),
     findReferences: jest.fn(),
+    documentSymbols: jest.fn().mockResolvedValue([]),
+    prepareCallHierarchy: jest.fn(),
+    outgoingCalls: jest.fn(),
     renameSymbol: jest.fn(),
     symbolKindToString: jest.fn((kind: number) => {
       const kindMap: Record<number, string> = {
@@ -256,6 +263,172 @@ describe('MCP Tool Handlers', () => {
       expect(result.content[0]?.text).toContain(`${uriToPath(pathToUri(SRC_TEST))}:4:7`);
       expect(result.content[0]?.text).toContain(`${uriToPath(pathToUri(SRC_OTHER))}:21:4`);
       expect(result.content[0]?.text).toContain('myVar (variable)');
+      expect(result.structuredContent).toMatchObject({
+        version: 1,
+        operation: 'find_references',
+        status: 'ok',
+        authority: 'language-server',
+        include_declaration: true,
+      });
+      expect(result.structuredContent?.queries).toHaveLength(1);
+    });
+
+    it('adds the smallest enclosing symbol and reads each reference file once per request', async () => {
+      mockClient.findSymbolsByName.mockResolvedValue({
+        matches: [
+          {
+            name: 'myVar',
+            kind: 13,
+            position: { line: 3, character: 6 },
+            range: {
+              start: { line: 3, character: 0 },
+              end: { line: 3, character: 20 },
+            },
+          },
+        ],
+      });
+      mockClient.findReferences.mockResolvedValue([
+        {
+          uri: pathToUri(SRC_TEST),
+          range: {
+            start: { line: 8, character: 4 },
+            end: { line: 8, character: 9 },
+          },
+        },
+        {
+          uri: pathToUri(SRC_TEST),
+          range: {
+            start: { line: 11, character: 4 },
+            end: { line: 11, character: 9 },
+          },
+        },
+      ]);
+      mockClient.documentSymbols.mockResolvedValue([
+        {
+          name: 'outer',
+          kind: 12,
+          range: {
+            start: { line: 5, character: 0 },
+            end: { line: 15, character: 99 },
+          },
+          selectionRange: {
+            start: { line: 5, character: 0 },
+            end: { line: 5, character: 5 },
+          },
+          children: [
+            {
+              name: 'inner',
+              kind: 12,
+              range: {
+                start: { line: 7, character: 0 },
+                end: { line: 9, character: 99 },
+              },
+              selectionRange: {
+                start: { line: 7, character: 0 },
+                end: { line: 7, character: 5 },
+              },
+            },
+          ],
+        },
+      ]);
+
+      const result = await findReferencesTool.handler(
+        { file_path: 'test.ts', symbol_name: 'myVar' },
+        asClient(mockClient)
+      );
+      const queries = result.structuredContent?.queries as Array<{
+        references: Array<Record<string, unknown>>;
+      }>;
+
+      expect(mockClient.documentSymbols).toHaveBeenCalledTimes(1);
+      expect(queries[0]?.references).toMatchObject([
+        { owner_status: 'found', owner: { name: 'inner', kind: 'function' } },
+        { owner_status: 'found', owner: { name: 'outer', kind: 'function' } },
+      ]);
+      expect(result.content[0]?.text).toContain('— inner (function)');
+      expect(result.content[0]?.text).toContain('— outer (function)');
+    });
+
+    it('shares the document-symbol cache across ambiguous symbol matches', async () => {
+      mockClient.findSymbolsByName.mockResolvedValue({
+        matches: [
+          {
+            name: 'shared',
+            kind: 12,
+            position: { line: 1, character: 1 },
+            range: {
+              start: { line: 1, character: 0 },
+              end: { line: 2, character: 0 },
+            },
+          },
+          {
+            name: 'shared',
+            kind: 12,
+            position: { line: 5, character: 1 },
+            range: {
+              start: { line: 5, character: 0 },
+              end: { line: 6, character: 0 },
+            },
+          },
+        ],
+      });
+      mockClient.findReferences.mockResolvedValue([
+        {
+          uri: pathToUri(SRC_OTHER),
+          range: {
+            start: { line: 10, character: 2 },
+            end: { line: 10, character: 8 },
+          },
+        },
+      ]);
+      mockClient.documentSymbols.mockResolvedValue([]);
+
+      await findReferencesTool.handler(
+        { file_path: 'test.ts', symbol_name: 'shared' },
+        asClient(mockClient)
+      );
+
+      expect(mockClient.findReferences).toHaveBeenCalledTimes(2);
+      expect(mockClient.documentSymbols).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps references when document-symbol enrichment is unavailable', async () => {
+      mockClient.findSymbolsByName.mockResolvedValue({
+        matches: [
+          {
+            name: 'myVar',
+            kind: 13,
+            position: { line: 3, character: 6 },
+            range: {
+              start: { line: 3, character: 0 },
+              end: { line: 3, character: 20 },
+            },
+          },
+        ],
+      });
+      mockClient.findReferences.mockResolvedValue([
+        {
+          uri: pathToUri(SRC_OTHER),
+          range: {
+            start: { line: 20, character: 3 },
+            end: { line: 20, character: 8 },
+          },
+        },
+      ]);
+      mockClient.documentSymbols.mockRejectedValue(new Error('document symbols unavailable'));
+
+      const result = await findReferencesTool.handler(
+        { file_path: 'test.ts', symbol_name: 'myVar' },
+        asClient(mockClient)
+      );
+      const queries = result.structuredContent?.queries as Array<{
+        reference_count: number;
+        references: Array<Record<string, unknown>>;
+      }>;
+
+      expect(queries[0]?.reference_count).toBe(1);
+      expect(queries[0]?.references).toMatchObject([{ owner_status: 'unavailable' }]);
+      expect(result.content[0]?.text).toContain('owner unavailable');
     });
 
     it('should pass include_declaration to findReferences', async () => {
@@ -330,6 +503,61 @@ describe('MCP Tool Handlers', () => {
 
       expect(result.content[0]?.text).toContain('No symbols found with name "nonExistent"');
       expect(mockClient.findReferences).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('get_outgoing_calls', () => {
+    it('preserves file and non-file call targets in text and structured output', async () => {
+      const sourceItem = {
+        name: 'handler',
+        kind: 12,
+        uri: pathToUri(SRC_TEST),
+        range: {
+          start: { line: 1, character: 0 },
+          end: { line: 5, character: 1 },
+        },
+        selectionRange: {
+          start: { line: 1, character: 5 },
+          end: { line: 1, character: 12 },
+        },
+      };
+      mockClient.prepareCallHierarchy.mockResolvedValue([sourceItem]);
+      mockClient.outgoingCalls.mockResolvedValue([
+        {
+          to: {
+            ...sourceItem,
+            name: 'local-call',
+            uri: pathToUri(SRC_OTHER),
+          },
+          fromRanges: [],
+        },
+        {
+          to: {
+            ...sourceItem,
+            name: 'library-call',
+            uri: 'jar:file:///tmp/library.jar!/core.clj',
+          },
+          fromRanges: [],
+        },
+      ]);
+
+      const result = await getOutgoingCallsTool.handler(
+        { file_path: SRC_TEST, line: 2, character: 6 },
+        asClient(mockClient)
+      );
+
+      expect(result.content[0]?.text).toContain(`${SRC_OTHER}:2:6`);
+      expect(result.content[0]?.text).toContain('jar:file:///tmp/library.jar!/core.clj:2:6');
+      expect(result.structuredContent).toMatchObject({
+        version: 1,
+        operation: 'get_outgoing_calls',
+        status: 'ok',
+        call_count: 2,
+        calls: [
+          { name: 'local-call', scheme: 'file', file_path: SRC_OTHER },
+          { name: 'library-call', scheme: 'jar' },
+        ],
+      });
     });
   });
 
