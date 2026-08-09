@@ -1,17 +1,24 @@
-import { beforeEach, describe, expect, it, jest } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import type { LSPClient } from './lsp-client.js';
 import { findDefinitionTool, findReferencesTool } from './tools/navigation.js';
 import { renameSymbolTool } from './tools/refactoring.js';
-import { getOutgoingCallsTool, resolveVarSurfaceTool } from './tools/symbols.js';
+import {
+  getOutgoingCallsTool,
+  resolveVarSurfaceTool,
+  resolveVarSurfacesTool,
+} from './tools/symbols.js';
 import { pathToUri, uriToPath } from './utils.js';
 
 // Platform-neutral absolute paths for test fixtures
-const SRC_IMPL = join(tmpdir(), 'src', 'impl.ts');
-const SRC_CLASSES = join(tmpdir(), 'src', 'classes.ts');
-const SRC_TEST = join(tmpdir(), 'src', 'test.ts');
-const SRC_OTHER = join(tmpdir(), 'src', 'other.ts');
+const CANONICAL_TMP = realpathSync(tmpdir());
+const SRC_IMPL = join(CANONICAL_TMP, 'src', 'impl.ts');
+const SRC_CLASSES = join(CANONICAL_TMP, 'src', 'classes.ts');
+const SRC_TEST = join(CANONICAL_TMP, 'src', 'test.ts');
+const SRC_OTHER = join(CANONICAL_TMP, 'src', 'other.ts');
 
 type MockLSPClient = {
   findSymbolsByName: ReturnType<typeof jest.fn>;
@@ -23,11 +30,18 @@ type MockLSPClient = {
   renameSymbol: ReturnType<typeof jest.fn>;
   symbolKindToString: ReturnType<typeof jest.fn>;
   syncFileContent: ReturnType<typeof jest.fn>;
+  synchronizeSemanticFiles: ReturnType<typeof jest.fn>;
+  verifySemanticFiles: ReturnType<typeof jest.fn>;
   workspaceSymbol: ReturnType<typeof jest.fn>;
+  workspaceSymbolForFile: ReturnType<typeof jest.fn>;
+  configuredWorkspaceRootsForExtension: ReturnType<typeof jest.fn>;
+  configuredWorkspaceCandidatesForNamespace: ReturnType<typeof jest.fn>;
+  restartServers: ReturnType<typeof jest.fn>;
+  getConfigStatus: ReturnType<typeof jest.fn>;
 };
 
 function createMockClient(): MockLSPClient {
-  return {
+  const client: MockLSPClient = {
     findSymbolsByName: jest.fn(),
     findDefinition: jest.fn(),
     findReferences: jest.fn(),
@@ -45,8 +59,37 @@ function createMockClient(): MockLSPClient {
       return kindMap[kind] || 'unknown';
     }),
     syncFileContent: jest.fn().mockResolvedValue(undefined),
+    synchronizeSemanticFiles: jest.fn(async (_anchorFile: string, filePaths: string[]) => ({
+      lspSession: 'lsp-test-session',
+      files: Object.fromEntries(
+        filePaths.map((filePath) => [
+          filePath,
+          {
+            file: relative(realpathSync(tmpdir()), filePath).replaceAll('\\', '/'),
+            filePath,
+            sourceSha256: 'a'.repeat(64),
+            version: 1,
+          },
+        ])
+      ),
+    })),
+    verifySemanticFiles: jest.fn().mockResolvedValue(undefined),
     workspaceSymbol: jest.fn(),
+    workspaceSymbolForFile: jest.fn(),
+    configuredWorkspaceRootsForExtension: jest.fn().mockReturnValue([realpathSync(tmpdir())]),
+    configuredWorkspaceCandidatesForNamespace: jest.fn().mockReturnValue({
+      roots: [],
+      files: [],
+      metadata_complete: false,
+      configured_root_count: 1,
+    }),
+    restartServers: jest.fn(),
+    getConfigStatus: jest.fn().mockReturnValue({ workspaces: [] }),
   };
+  client.workspaceSymbolForFile.mockImplementation((_filePath: string, query: string) =>
+    client.workspaceSymbol(query)
+  );
+  return client;
 }
 
 function asClient(mock: MockLSPClient): LSPClient {
@@ -55,12 +98,719 @@ function asClient(mock: MockLSPClient): LSPClient {
 
 describe('MCP Tool Handlers', () => {
   let mockClient: MockLSPClient;
+  const temporaryDirectories: string[] = [];
 
   beforeEach(() => {
     mockClient = createMockClient();
   });
 
+  afterEach(() => {
+    for (const directory of temporaryDirectories.splice(0)) {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   describe('resolve_var_surface', () => {
+    it('uses an exact owner-token anchor without requesting document symbols', async () => {
+      const workspaceRoot = mkdtempSync(join(tmpdir(), 'cclsp-source-anchor-'));
+      temporaryDirectories.push(workspaceRoot);
+      const definitionFile = join(workspaceRoot, 'src', 'sample', 'core.clj');
+      const source = '(ns sample.core)\n\n(defn target [] :current)\n';
+      mkdirSync(join(workspaceRoot, 'src', 'sample'), { recursive: true });
+      writeFileSync(definitionFile, source);
+      const sourceSha256 = createHash('sha256').update(source).digest('hex');
+      const calls: string[] = [];
+
+      mockClient.workspaceSymbol.mockRejectedValue(new Error('stale fuzzy lookup must not run'));
+      mockClient.workspaceSymbolForFile.mockRejectedValue(
+        new Error('stale fuzzy lookup must not run')
+      );
+      mockClient.synchronizeSemanticFiles.mockImplementation(
+        async (_anchorFile: string, filePaths: string[]) => {
+          calls.push('synchronize');
+          return {
+            lspSession: 'lsp-anchored-session',
+            files: Object.fromEntries(
+              filePaths.map((filePath) => [
+                filePath,
+                {
+                  file: 'src/sample/core.clj',
+                  filePath,
+                  sourceSha256,
+                  version: 2,
+                },
+              ])
+            ),
+          };
+        }
+      );
+      mockClient.findReferences.mockResolvedValue([]);
+
+      const result = await resolveVarSurfaceTool.handler(
+        {
+          var: 'sample.core/target',
+          workspace_root: workspaceRoot,
+          source_anchor: {
+            file: 'src/sample/core.clj',
+            source_sha256: sourceSha256,
+            owner: 'target',
+            range: {
+              start: { line: 2, character: 0 },
+              end: { line: 2, character: 25 },
+            },
+            selection_range: {
+              start: { line: 2, character: 6 },
+              end: { line: 2, character: 12 },
+            },
+          },
+        },
+        asClient(mockClient)
+      );
+
+      expect(calls).toEqual(['synchronize']);
+      expect(mockClient.workspaceSymbol).not.toHaveBeenCalled();
+      expect(mockClient.workspaceSymbolForFile).not.toHaveBeenCalled();
+      expect(mockClient.findSymbolsByName).not.toHaveBeenCalled();
+      expect(mockClient.documentSymbols).not.toHaveBeenCalled();
+      expect(mockClient.findReferences).toHaveBeenCalledWith(
+        realpathSync(definitionFile),
+        { line: 2, character: 6 },
+        true
+      );
+      expect(result.structuredContent).toMatchObject({
+        version: 3,
+        workspace_root: realpathSync(workspaceRoot),
+        lsp_session: 'lsp-anchored-session',
+        definition: {
+          qualified_var: 'sample.core/target',
+          file: 'src/sample/core.clj',
+          source_sha256: sourceSha256,
+          owner: 'target',
+          range: {
+            start: { line: 2, character: 0 },
+            end: { line: 2, character: 25 },
+          },
+        },
+      });
+    });
+
+    it('refuses an anchored owner-token mismatch before semantic synchronization', async () => {
+      const workspaceRoot = mkdtempSync(join(tmpdir(), 'cclsp-owner-token-mismatch-'));
+      temporaryDirectories.push(workspaceRoot);
+      const definitionFile = join(workspaceRoot, 'src', 'sample', 'core.clj');
+      const source = '(ns sample.core)\n\n(defn target [] :current)\n';
+      mkdirSync(join(workspaceRoot, 'src', 'sample'), { recursive: true });
+      writeFileSync(definitionFile, source);
+      const sourceSha256 = createHash('sha256').update(source).digest('hex');
+
+      const result = await resolveVarSurfaceTool.handler(
+        {
+          var: 'sample.core/target',
+          workspace_root: workspaceRoot,
+          source_anchor: {
+            file: 'src/sample/core.clj',
+            source_sha256: sourceSha256,
+            owner: 'target',
+            range: {
+              start: { line: 2, character: 0 },
+              end: { line: 2, character: 25 },
+            },
+            selection_range: {
+              start: { line: 2, character: 6 },
+              end: { line: 2, character: 11 },
+            },
+          },
+        },
+        asClient(mockClient)
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain('source-anchor-selection-token-mismatch');
+      expect(mockClient.synchronizeSemanticFiles).not.toHaveBeenCalled();
+      expect(mockClient.findReferences).not.toHaveBeenCalled();
+    });
+
+    it('refuses an owner-token selection outside the whole owner range', async () => {
+      const workspaceRoot = mkdtempSync(join(tmpdir(), 'cclsp-owner-token-outside-range-'));
+      temporaryDirectories.push(workspaceRoot);
+      const definitionFile = join(workspaceRoot, 'src', 'sample', 'core.clj');
+      const source = '(ns sample.core)\n\n(defn target [] :current)\n';
+      mkdirSync(join(workspaceRoot, 'src', 'sample'), { recursive: true });
+      writeFileSync(definitionFile, source);
+      const sourceSha256 = createHash('sha256').update(source).digest('hex');
+
+      const result = await resolveVarSurfaceTool.handler(
+        {
+          var: 'sample.core/target',
+          workspace_root: workspaceRoot,
+          source_anchor: {
+            file: 'src/sample/core.clj',
+            source_sha256: sourceSha256,
+            owner: 'target',
+            range: {
+              start: { line: 2, character: 7 },
+              end: { line: 2, character: 25 },
+            },
+            selection_range: {
+              start: { line: 2, character: 6 },
+              end: { line: 2, character: 12 },
+            },
+          },
+        },
+        asClient(mockClient)
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain('source-anchor-selection-outside-owner');
+      expect(mockClient.synchronizeSemanticFiles).not.toHaveBeenCalled();
+      expect(mockClient.findReferences).not.toHaveBeenCalled();
+    });
+
+    it('restarts only the anchored workspace after a document-symbol timeout and rebuilds the proof', async () => {
+      const workspaceRoot = mkdtempSync(join(tmpdir(), 'cclsp-source-anchor-recovery-'));
+      temporaryDirectories.push(workspaceRoot);
+      const definitionFile = join(workspaceRoot, 'src', 'sample', 'core.clj');
+      const source = '(ns sample.core)\n\n(defn target [] :current)\n';
+      mkdirSync(join(workspaceRoot, 'src', 'sample'), { recursive: true });
+      writeFileSync(definitionFile, source);
+      const sourceSha256 = createHash('sha256').update(source).digest('hex');
+      let session = 0;
+      mockClient.synchronizeSemanticFiles.mockImplementation(
+        async (_anchorFile: string, filePaths: string[]) => {
+          session += 1;
+          return {
+            lspSession: `lsp-session-${session}`,
+            files: Object.fromEntries(
+              filePaths.map((filePath) => [
+                filePath,
+                {
+                  file: 'src/sample/core.clj',
+                  filePath,
+                  sourceSha256,
+                  version: 1,
+                },
+              ])
+            ),
+          };
+        }
+      );
+      mockClient.findSymbolsByName
+        .mockRejectedValueOnce(
+          new Error('LSP request timeout: textDocument/documentSymbol (30000ms)')
+        )
+        .mockResolvedValue({
+          matches: [
+            {
+              name: 'target',
+              kind: 12,
+              position: { line: 2, character: 6 },
+              range: { start: { line: 2, character: 0 }, end: { line: 2, character: 25 } },
+            },
+          ],
+        });
+      mockClient.findReferences.mockResolvedValue([]);
+      mockClient.restartServers.mockResolvedValue({
+        success: true,
+        restarted: ['clojure-lsp (clj, cljs, cljc, edn)'],
+        failed: [],
+        message: 'Successfully restarted 1 LSP server(s)',
+        workspaceRecoveries: [
+          {
+            workspace_root: realpathSync(workspaceRoot),
+            count: 1,
+            at: '2026-08-08T00:00:00.000Z',
+            reason: 'LSP request timeout: textDocument/documentSymbol (30000ms)',
+            previous_session: 'lsp-session-1',
+            current_session: 'lsp-session-2',
+            previous_child_pid: 111,
+            current_child_pid: 222,
+            previous_exit: 'graceful',
+            termination_elapsed_ms: 33,
+          },
+        ],
+      });
+      mockClient.getConfigStatus.mockReturnValue({
+        workspaces: [{ workspace_root: realpathSync(workspaceRoot), initialized: true }],
+      });
+
+      const result = await resolveVarSurfaceTool.handler(
+        {
+          var: 'sample.core/target',
+          workspace_root: workspaceRoot,
+          source_anchor: {
+            file: 'src/sample/core.clj',
+            source_sha256: sourceSha256,
+            owner: 'target',
+            range: {
+              start: { line: 2, character: 0 },
+              end: { line: 2, character: 25 },
+            },
+          },
+        },
+        asClient(mockClient)
+      );
+
+      expect(mockClient.restartServers).toHaveBeenCalledWith(
+        undefined,
+        realpathSync(workspaceRoot),
+        'LSP request timeout: textDocument/documentSymbol (30000ms)'
+      );
+      expect(mockClient.findSymbolsByName).toHaveBeenCalledTimes(2);
+      expect(mockClient.synchronizeSemanticFiles).toHaveBeenCalledTimes(2);
+      expect(result.content[0]?.text).toContain('Recovered the unresponsive workspace LSP');
+      expect(result.structuredContent).toMatchObject({
+        lsp_session: 'lsp-session-2',
+        semantic_recovery: {
+          attempted: true,
+          workspace_root: realpathSync(workspaceRoot),
+          reason: 'LSP request timeout: textDocument/documentSymbol (30000ms)',
+          workspace_recovery: {
+            previous_session: 'lsp-session-1',
+            current_session: 'lsp-session-2',
+            previous_child_pid: 111,
+            current_child_pid: 222,
+            previous_exit: 'graceful',
+            termination_elapsed_ms: 33,
+          },
+        },
+      });
+    });
+
+    it('returns retained source evidence when recovery starts but is not ready', async () => {
+      const workspaceRoot = mkdtempSync(join(tmpdir(), 'cclsp-source-anchor-bounded-recovery-'));
+      temporaryDirectories.push(workspaceRoot);
+      const definitionFile = join(workspaceRoot, 'src', 'sample', 'core.clj');
+      const source = '(ns sample.core)\n\n(defn target [] :current)\n';
+      mkdirSync(join(workspaceRoot, 'src', 'sample'), { recursive: true });
+      writeFileSync(definitionFile, source);
+      const sourceSha256 = createHash('sha256').update(source).digest('hex');
+      mockClient.synchronizeSemanticFiles.mockResolvedValue({
+        lspSession: 'lsp-before-timeout',
+        files: {
+          [realpathSync(definitionFile)]: {
+            file: 'src/sample/core.clj',
+            filePath: realpathSync(definitionFile),
+            sourceSha256,
+            version: 1,
+          },
+        },
+      });
+      mockClient.findSymbolsByName.mockRejectedValue(
+        new Error('LSP request timeout: textDocument/documentSymbol (30000ms)')
+      );
+      mockClient.restartServers.mockResolvedValue({
+        success: true,
+        restarted: ['clojure-lsp (clj, cljs, cljc, edn)'],
+        failed: [],
+        message: 'Successfully restarted 1 LSP server(s)',
+        workspaceRecoveries: [
+          {
+            workspace_root: realpathSync(workspaceRoot),
+            count: 1,
+            at: '2026-08-08T00:00:00.000Z',
+            reason: 'LSP request timeout: textDocument/documentSymbol (30000ms)',
+            previous_session: 'lsp-before-timeout',
+            current_session: 'lsp-after-timeout',
+            previous_child_pid: 111,
+            current_child_pid: 222,
+            previous_exit: 'forced',
+            termination_elapsed_ms: 3001,
+          },
+        ],
+      });
+      mockClient.getConfigStatus.mockReturnValue({
+        workspaces: [
+          {
+            workspace_root: realpathSync(workspaceRoot),
+            initialized: false,
+            lsp_session: null,
+            child_pid: null,
+          },
+        ],
+      });
+
+      const result = await resolveVarSurfaceTool.handler(
+        {
+          var: 'sample.core/target',
+          workspace_root: workspaceRoot,
+          source_anchor: {
+            file: 'src/sample/core.clj',
+            source_sha256: sourceSha256,
+            owner: 'target',
+            range: {
+              start: { line: 2, character: 0 },
+              end: { line: 2, character: 25 },
+            },
+          },
+        },
+        asClient(mockClient)
+      );
+
+      expect(mockClient.findSymbolsByName).toHaveBeenCalledTimes(1);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        status: 'refused',
+        error_type: 'semantic-provider-timeout',
+        failed_lsp_phase: 'textDocument/documentSymbol',
+        recovery_attempted: true,
+        recovery_result: { success: true, ready: false },
+        retained_definition_evidence: {
+          file: 'src/sample/core.clj',
+          source_sha256: sourceSha256,
+          owner: 'target',
+        },
+        next_action: 'retry_same_request',
+      });
+    });
+
+    it('turns workspace-symbol timeout into an anchored-retry diagnostic', async () => {
+      const workspaceRoot = mkdtempSync(join(tmpdir(), 'cclsp-workspace-symbol-timeout-'));
+      temporaryDirectories.push(workspaceRoot);
+      mockClient.workspaceSymbolForFile.mockRejectedValue(
+        new Error('LSP request timeout: workspace/symbol (30000ms)')
+      );
+      mockClient.configuredWorkspaceRootsForExtension.mockReturnValue([
+        realpathSync(workspaceRoot),
+      ]);
+      mockClient.getConfigStatus.mockReturnValue({
+        workspaces: [
+          {
+            workspace_root: realpathSync(workspaceRoot),
+            initialized: true,
+            lsp_session: 'lsp-timeout-session',
+            child_pid: 1234,
+          },
+        ],
+      });
+
+      const result = await resolveVarSurfaceTool.handler(
+        { var: 'sample.core/target', workspace_root: workspaceRoot },
+        asClient(mockClient)
+      );
+
+      expect(result.isError).toBe(true);
+      expect(mockClient.restartServers).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        status: 'refused',
+        error_type: 'semantic-workspace-search-incomplete',
+        requested_workspace_root: realpathSync(workspaceRoot),
+        candidate_roots: [],
+        next_action: 'retry_same_request',
+        next_call: {
+          tool: 'resolve_var_surface',
+          arguments: {
+            var: 'sample.core/target',
+            workspace_root: realpathSync(workspaceRoot),
+          },
+        },
+      });
+    });
+
+    it('resolves a unique Var from a configured sibling workspace while retaining the caller root', async () => {
+      const parent = mkdtempSync(join(tmpdir(), 'cclsp-sibling-resolution-'));
+      temporaryDirectories.push(parent);
+      const callerRoot = join(parent, 'server2');
+      const siblingRoot = join(parent, 'sibling-service');
+      const definitionFile = join(siblingRoot, 'src', 'sample', 'storage.clj');
+      mkdirSync(callerRoot, { recursive: true });
+      mkdirSync(join(siblingRoot, 'src', 'sample'), { recursive: true });
+      writeFileSync(definitionFile, '(ns sample.storage)\n(defn start [] :started)\n');
+      const canonicalDefinitionFile = realpathSync(definitionFile);
+      const caller = realpathSync(callerRoot);
+      const sibling = realpathSync(siblingRoot);
+      const definition = {
+        name: 'start',
+        containerName: 'sample.storage',
+        kind: 12,
+        location: {
+          uri: pathToUri(canonicalDefinitionFile),
+          range: { start: { line: 1, character: 6 }, end: { line: 1, character: 11 } },
+        },
+      };
+      mockClient.configuredWorkspaceRootsForExtension.mockReturnValue([caller, sibling]);
+      mockClient.configuredWorkspaceCandidatesForNamespace.mockReturnValue({
+        roots: [sibling],
+        files: [canonicalDefinitionFile],
+        metadata_complete: true,
+        configured_root_count: 2,
+      });
+      mockClient.workspaceSymbolForFile.mockImplementation(async (filePath: string) =>
+        filePath.startsWith(sibling) ? [definition] : []
+      );
+      mockClient.findSymbolsByName.mockResolvedValue({
+        matches: [
+          {
+            name: 'start',
+            kind: 12,
+            position: { line: 1, character: 6 },
+            range: { start: { line: 1, character: 0 }, end: { line: 1, character: 24 } },
+          },
+        ],
+      });
+      mockClient.findReferences.mockResolvedValue([]);
+
+      const result = await resolveVarSurfaceTool.handler(
+        { var: 'sample.storage/start', workspace_root: caller },
+        asClient(mockClient)
+      );
+
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        status: 'ok',
+        requested_workspace_root: caller,
+        authoritative_workspace_root: sibling,
+        workspace_root: sibling,
+        definition: {
+          qualified_var: 'sample.storage/start',
+          file_path: canonicalDefinitionFile,
+        },
+        workspace_search: {
+          selection: {
+            strategy: 'source-root-shortlist',
+            metadata_complete: true,
+            configured_root_count: 2,
+            candidate_roots: [sibling],
+            candidate_files: [canonicalDefinitionFile],
+          },
+          outcomes: [{ workspace_root: sibling, status: 'ok', exact_count: 1 }],
+        },
+      });
+      expect(mockClient.workspaceSymbolForFile).toHaveBeenCalledTimes(2);
+      expect(mockClient.workspaceSymbolForFile.mock.calls).toEqual([
+        [join(sibling, '.clj-surgeon-workspace-anchor.clj'), 'start'],
+        [canonicalDefinitionFile, 'start'],
+      ]);
+      expect(
+        mockClient.workspaceSymbolForFile.mock.calls.every(([filePath]) =>
+          String(filePath).startsWith(sibling)
+        )
+      ).toBe(true);
+    });
+
+    it('returns a typed clean miss with every configured candidate root', async () => {
+      const parent = mkdtempSync(join(tmpdir(), 'cclsp-cross-root-miss-'));
+      temporaryDirectories.push(parent);
+      const callerRoot = join(parent, 'caller');
+      const siblingRoot = join(parent, 'sibling');
+      mkdirSync(callerRoot, { recursive: true });
+      mkdirSync(siblingRoot, { recursive: true });
+      const caller = realpathSync(callerRoot);
+      const sibling = realpathSync(siblingRoot);
+      mockClient.configuredWorkspaceRootsForExtension.mockReturnValue([caller, sibling]);
+      mockClient.workspaceSymbolForFile.mockResolvedValue([]);
+
+      const result = await resolveVarSurfaceTool.handler(
+        { var: 'sample.missing/target', workspace_root: caller },
+        asClient(mockClient)
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        status: 'refused',
+        error_type: 'semantic-var-not-found',
+        requested_workspace_root: caller,
+        candidates: [],
+        workspace_outcomes: [
+          { workspace_root: caller, status: 'ok', exact_count: 0 },
+          { workspace_root: sibling, status: 'ok', exact_count: 0 },
+        ],
+        next_action: 'check_workspace_configuration',
+      });
+    });
+
+    it('returns all exact candidates instead of guessing across workspaces', async () => {
+      const parent = mkdtempSync(join(tmpdir(), 'cclsp-cross-root-ambiguous-'));
+      temporaryDirectories.push(parent);
+      const callerRoot = join(parent, 'caller');
+      const siblingRoot = join(parent, 'sibling');
+      const relativeDefinition = join('src', 'sample', 'core.clj');
+      const callerFile = join(callerRoot, relativeDefinition);
+      const siblingFile = join(siblingRoot, relativeDefinition);
+      mkdirSync(join(callerRoot, 'src', 'sample'), { recursive: true });
+      mkdirSync(join(siblingRoot, 'src', 'sample'), { recursive: true });
+      writeFileSync(callerFile, '(ns sample.core)\n(defn target [] :caller)\n');
+      writeFileSync(siblingFile, '(ns sample.core)\n(defn target [] :sibling)\n');
+      const caller = realpathSync(callerRoot);
+      const sibling = realpathSync(siblingRoot);
+      mockClient.configuredWorkspaceRootsForExtension.mockReturnValue([caller, sibling]);
+      mockClient.workspaceSymbolForFile.mockImplementation(async (filePath: string) => {
+        const root = filePath.startsWith(caller) ? caller : sibling;
+        return [
+          {
+            name: 'target',
+            containerName: 'sample.core',
+            kind: 12,
+            location: {
+              uri: pathToUri(join(root, relativeDefinition)),
+              range: { start: { line: 1, character: 6 }, end: { line: 1, character: 12 } },
+            },
+          },
+        ];
+      });
+
+      const result = await resolveVarSurfaceTool.handler(
+        { var: 'sample.core/target', workspace_root: caller },
+        asClient(mockClient)
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        status: 'refused',
+        error_type: 'semantic-var-ambiguous',
+        requested_workspace_root: caller,
+        candidate_roots: [caller, sibling],
+        next_action: 'inspect_candidate',
+      });
+      expect((result.structuredContent?.candidates as unknown[]).length).toBe(2);
+      expect(mockClient.synchronizeSemanticFiles).not.toHaveBeenCalled();
+    });
+
+    it('retains completed sibling candidates when another workspace times out', async () => {
+      const parent = mkdtempSync(join(tmpdir(), 'cclsp-cross-root-partial-'));
+      temporaryDirectories.push(parent);
+      const callerRoot = join(parent, 'caller');
+      const siblingRoot = join(parent, 'sibling');
+      const wedgedRoot = join(parent, 'wedged');
+      const definitionFile = join(siblingRoot, 'src', 'sample', 'core.clj');
+      for (const root of [callerRoot, siblingRoot, wedgedRoot])
+        mkdirSync(root, { recursive: true });
+      mkdirSync(join(siblingRoot, 'src', 'sample'), { recursive: true });
+      writeFileSync(definitionFile, '(ns sample.core)\n(defn target [] :sibling)\n');
+      const canonicalDefinitionFile = realpathSync(definitionFile);
+      const caller = realpathSync(callerRoot);
+      const sibling = realpathSync(siblingRoot);
+      const wedged = realpathSync(wedgedRoot);
+      mockClient.configuredWorkspaceRootsForExtension.mockReturnValue([caller, sibling, wedged]);
+      mockClient.workspaceSymbolForFile.mockImplementation(async (filePath: string) => {
+        if (filePath.startsWith(wedged)) {
+          throw new Error('LSP request timeout: workspace/symbol (10000ms)');
+        }
+        if (filePath.startsWith(sibling)) {
+          return [
+            {
+              name: 'target',
+              containerName: 'sample.core',
+              kind: 12,
+              location: {
+                uri: pathToUri(canonicalDefinitionFile),
+                range: { start: { line: 1, character: 6 }, end: { line: 1, character: 12 } },
+              },
+            },
+          ];
+        }
+        return [];
+      });
+
+      const result = await resolveVarSurfaceTool.handler(
+        { var: 'sample.core/target', workspace_root: caller },
+        asClient(mockClient)
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        status: 'refused',
+        error_type: 'semantic-workspace-search-incomplete',
+        candidate_roots: [sibling],
+        candidates: [{ file: canonicalDefinitionFile, authoritative_workspace_root: sibling }],
+        next_action: 'retry_same_request',
+        next_call: {
+          tool: 'resolve_var_surface',
+          arguments: { var: 'sample.core/target', workspace_root: caller },
+        },
+      });
+      expect(result.structuredContent?.workspace_outcomes).toEqual([
+        { workspace_root: caller, status: 'ok', symbol_count: 0, exact_count: 0 },
+        { workspace_root: sibling, status: 'ok', symbol_count: 1, exact_count: 1 },
+        {
+          workspace_root: wedged,
+          status: 'timeout',
+          reason: 'LSP request timeout: workspace/symbol (10000ms)',
+        },
+      ]);
+    });
+
+    it('refuses a stale source anchor before synchronizing or querying the language server', async () => {
+      const workspaceRoot = mkdtempSync(join(tmpdir(), 'cclsp-stale-anchor-'));
+      temporaryDirectories.push(workspaceRoot);
+      const definitionFile = join(workspaceRoot, 'src', 'sample', 'core.clj');
+      mkdirSync(join(workspaceRoot, 'src', 'sample'), { recursive: true });
+      writeFileSync(definitionFile, '(ns sample.core)\n(defn target [] :current)\n');
+
+      const result = await resolveVarSurfaceTool.handler(
+        {
+          var: 'sample.core/target',
+          workspace_root: workspaceRoot,
+          source_anchor: {
+            file: 'src/sample/core.clj',
+            source_sha256: '0'.repeat(64),
+            owner: 'target',
+            range: {
+              start: { line: 1, character: 0 },
+              end: { line: 1, character: 24 },
+            },
+          },
+        },
+        asClient(mockClient)
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain('source-anchor-drift');
+      expect(mockClient.synchronizeSemanticFiles).not.toHaveBeenCalled();
+      expect(mockClient.findSymbolsByName).not.toHaveBeenCalled();
+    });
+
+    it('refuses a current document symbol outside the anchored owner range', async () => {
+      const workspaceRoot = mkdtempSync(join(tmpdir(), 'cclsp-owner-range-'));
+      temporaryDirectories.push(workspaceRoot);
+      const definitionFile = join(workspaceRoot, 'src', 'sample', 'core.clj');
+      const source = '(ns sample.core)\n(defn other [] 1)\n(defn target [] 2)\n';
+      mkdirSync(join(workspaceRoot, 'src', 'sample'), { recursive: true });
+      writeFileSync(definitionFile, source);
+      const sourceSha256 = createHash('sha256').update(source).digest('hex');
+      mockClient.synchronizeSemanticFiles.mockResolvedValue({
+        lspSession: 'lsp-anchored-session',
+        files: {
+          [realpathSync(definitionFile)]: {
+            file: 'src/sample/core.clj',
+            filePath: realpathSync(definitionFile),
+            sourceSha256,
+            version: 2,
+          },
+        },
+      });
+      mockClient.findSymbolsByName.mockResolvedValue({
+        matches: [
+          {
+            name: 'target',
+            kind: 12,
+            position: { line: 2, character: 6 },
+            range: { start: { line: 2, character: 0 }, end: { line: 2, character: 18 } },
+          },
+        ],
+      });
+
+      const result = await resolveVarSurfaceTool.handler(
+        {
+          var: 'sample.core/target',
+          workspace_root: workspaceRoot,
+          source_anchor: {
+            file: 'src/sample/core.clj',
+            source_sha256: sourceSha256,
+            owner: 'target',
+            range: {
+              start: { line: 1, character: 0 },
+              end: { line: 1, character: 18 },
+            },
+          },
+        },
+        asClient(mockClient)
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain('outside-source-anchor');
+      expect(mockClient.findReferences).not.toHaveBeenCalled();
+    });
+
     it('resolves one fully qualified Var directly to owner-enriched references', async () => {
       mockClient.workspaceSymbol.mockResolvedValue([
         {
@@ -111,22 +861,53 @@ describe('MCP Tool Handlers', () => {
       ]);
 
       const result = await resolveVarSurfaceTool.handler(
-        { var: 'sample.core/target' },
+        { var: 'sample.core/target', workspace_root: tmpdir() },
         asClient(mockClient)
       );
 
-      expect(mockClient.workspaceSymbol).toHaveBeenCalledWith('target');
+      expect(mockClient.workspaceSymbolForFile).toHaveBeenNthCalledWith(
+        1,
+        join(realpathSync(tmpdir()), '.clj-surgeon-workspace-anchor.clj'),
+        'target'
+      );
       expect(mockClient.findReferences).toHaveBeenCalledWith(
         SRC_IMPL,
         { line: 4, character: 6 },
         true
       );
       expect(result.structuredContent).toMatchObject({
+        version: 3,
         operation: 'resolve_var_surface',
-        definition: { qualified_var: 'sample.core/target', file_path: SRC_IMPL },
+        workspace_root: realpathSync(tmpdir()),
+        lsp_session: 'lsp-test-session',
+        definition: {
+          qualified_var: 'sample.core/target',
+          file_path: SRC_IMPL,
+          file: 'src/impl.ts',
+          source_sha256: 'a'.repeat(64),
+          lsp_session: 'lsp-test-session',
+          owner: 'target',
+          range: {
+            start: { line: 4, character: 6 },
+            end: { line: 4, character: 12 },
+          },
+        },
         reference_count: 1,
-        references: [{ owner_status: 'found', owner: { name: 'caller' } }],
+        references: [
+          {
+            owner_status: 'found',
+            owner: 'caller',
+            file: 'src/other.ts',
+            source_sha256: 'a'.repeat(64),
+            lsp_session: 'lsp-test-session',
+            range: {
+              start: { line: 9, character: 3 },
+              end: { line: 9, character: 9 },
+            },
+          },
+        ],
       });
+      expect(mockClient.verifySemanticFiles).toHaveBeenCalledTimes(1);
     });
 
     it('refuses an ambiguous fully qualified Var instead of guessing', async () => {
@@ -149,6 +930,102 @@ describe('MCP Tool Handlers', () => {
       expect(result.isError).toBe(true);
       expect(result.content[0]?.text).toContain('expected exactly one');
       expect(mockClient.findReferences).not.toHaveBeenCalled();
+    });
+
+    it('preserves ownerless references for exact-source owner resolution', async () => {
+      mockClient.workspaceSymbol.mockResolvedValue([
+        {
+          name: 'target',
+          containerName: 'sample.core',
+          kind: 12,
+          location: {
+            uri: pathToUri(SRC_IMPL),
+            range: { start: { line: 4, character: 6 }, end: { line: 4, character: 12 } },
+          },
+        },
+      ]);
+      mockClient.findSymbolsByName.mockResolvedValue({
+        matches: [
+          {
+            name: 'target',
+            kind: 12,
+            position: { line: 4, character: 6 },
+            range: { start: { line: 4, character: 0 }, end: { line: 6, character: 1 } },
+          },
+        ],
+      });
+      mockClient.findReferences.mockResolvedValue([
+        {
+          uri: pathToUri(SRC_OTHER),
+          range: { start: { line: 9, character: 3 }, end: { line: 9, character: 9 } },
+        },
+      ]);
+      mockClient.documentSymbols.mockResolvedValue([]);
+
+      const result = await resolveVarSurfaceTool.handler(
+        { var: 'sample.core/target' },
+        asClient(mockClient)
+      );
+
+      expect(result.isError).toBeUndefined();
+      expect(result.structuredContent).toMatchObject({
+        version: 3,
+        lsp_session: 'lsp-test-session',
+        reference_count: 1,
+        references: [
+          {
+            file: 'src/other.ts',
+            source_sha256: 'a'.repeat(64),
+            owner_status: 'unresolved',
+            owner: null,
+            owner_details: null,
+            range: {
+              start: { line: 9, character: 3 },
+              end: { line: 9, character: 9 },
+            },
+          },
+        ],
+      });
+      expect(mockClient.verifySemanticFiles).toHaveBeenCalledTimes(1);
+    });
+
+    it('returns stable proof failure when source changes after the LSP query', async () => {
+      mockClient.workspaceSymbol.mockResolvedValue([
+        {
+          name: 'target',
+          containerName: 'sample.core',
+          kind: 12,
+          location: {
+            uri: pathToUri(SRC_IMPL),
+            range: { start: { line: 4, character: 6 }, end: { line: 4, character: 12 } },
+          },
+        },
+      ]);
+      mockClient.findSymbolsByName.mockResolvedValue({
+        matches: [
+          {
+            name: 'target',
+            kind: 12,
+            position: { line: 4, character: 6 },
+            range: { start: { line: 4, character: 0 }, end: { line: 6, character: 1 } },
+          },
+        ],
+      });
+      mockClient.findReferences.mockResolvedValue([]);
+      mockClient.verifySemanticFiles.mockRejectedValue(
+        new Error(
+          `semantic-source-drift: src/impl.ts changed from ${'a'.repeat(64)} to ${'b'.repeat(64)}`
+        )
+      );
+
+      const result = await resolveVarSurfaceTool.handler(
+        { var: 'sample.core/target' },
+        asClient(mockClient)
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain('semantic-source-drift');
+      expect(result.structuredContent).toBeUndefined();
     });
 
     it('uses the Clojure namespace file convention when LSP omits containerName', async () => {
@@ -184,6 +1061,99 @@ describe('MCP Tool Handlers', () => {
       expect(result.structuredContent).toMatchObject({
         definition: { qualified_var: 'sample.my-core/target', file_path: clojureFile },
       });
+    });
+  });
+
+  describe('resolve_var_surfaces', () => {
+    it('resolves related anchored Vars as one ordered audit without workspace-symbol discovery', async () => {
+      const workspaceRoot = mkdtempSync(join(tmpdir(), 'cclsp-anchored-surface-batch-'));
+      temporaryDirectories.push(workspaceRoot);
+      const definitionFile = join(workspaceRoot, 'src', 'sample', 'core.clj');
+      const source = '(ns sample.core)\n\n(defn alpha [] :alpha)\n\n(defn beta [] :beta)\n';
+      mkdirSync(join(workspaceRoot, 'src', 'sample'), { recursive: true });
+      writeFileSync(definitionFile, source);
+      const sourceSha256 = createHash('sha256').update(source).digest('hex');
+      mockClient.synchronizeSemanticFiles.mockImplementation(
+        async (_anchorFile: string, filePaths: string[]) => ({
+          lspSession: 'lsp-batched-session',
+          files: Object.fromEntries(
+            filePaths.map((filePath) => [
+              filePath,
+              {
+                file: 'src/sample/core.clj',
+                filePath,
+                sourceSha256,
+                version: 1,
+              },
+            ])
+          ),
+        })
+      );
+      mockClient.findSymbolsByName.mockImplementation(
+        async (_filePath: string, symbolName: string) => {
+          const line = symbolName === 'alpha' ? 2 : 4;
+          return {
+            matches: [
+              {
+                name: symbolName,
+                kind: 12,
+                position: { line, character: 6 },
+                range: { start: { line, character: 0 }, end: { line, character: 22 } },
+              },
+            ],
+          };
+        }
+      );
+      mockClient.findReferences.mockResolvedValue([]);
+
+      const result = await resolveVarSurfacesTool.handler(
+        {
+          workspace_root: workspaceRoot,
+          subjects: [
+            {
+              var: 'sample.core/alpha',
+              source_anchor: {
+                file: 'src/sample/core.clj',
+                source_sha256: sourceSha256,
+                owner: 'alpha',
+                range: {
+                  start: { line: 2, character: 0 },
+                  end: { line: 2, character: 22 },
+                },
+              },
+            },
+            {
+              var: 'sample.core/beta',
+              source_anchor: {
+                file: 'src/sample/core.clj',
+                source_sha256: sourceSha256,
+                owner: 'beta',
+                range: {
+                  start: { line: 4, character: 0 },
+                  end: { line: 4, character: 22 },
+                },
+              },
+            },
+          ],
+        },
+        asClient(mockClient)
+      );
+
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        operation: 'resolve_var_surfaces',
+        status: 'ok',
+        outcome_count: 2,
+        resolved_count: 2,
+        refused_count: 0,
+      });
+      expect(
+        (result.structuredContent?.outcomes as Array<Record<string, unknown>>).map(
+          (outcome) => (outcome.definition as Record<string, unknown>).qualified_var
+        )
+      ).toEqual(['sample.core/alpha', 'sample.core/beta']);
+      expect(mockClient.workspaceSymbol).not.toHaveBeenCalled();
+      expect(mockClient.workspaceSymbolForFile).not.toHaveBeenCalled();
     });
   });
 

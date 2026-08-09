@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from './config.js';
@@ -46,6 +46,40 @@ describe('loadConfig', () => {
       const config = loadConfig(configFile);
       expect(config.servers).toHaveLength(1);
       expect(config.servers[0]?.extensions).toEqual(['ts']);
+    });
+
+    it('canonicalizes symlinked workspace roots before session creation', async () => {
+      process.env.CCLSP_CONFIG_PATH = '';
+      const workspace = join(testDir, 'workspace');
+      const alias = join(testDir, 'workspace-alias');
+      const configFile = join(testDir, 'cclsp.json');
+      mkdirSync(workspace);
+      await Bun.write(join(workspace, '.keep'), 'fixture');
+      symlinkSync(workspace, alias);
+      await writeFile(
+        configFile,
+        JSON.stringify({
+          servers: [{ extensions: ['clj'], command: ['clojure-lsp'], rootDir: alias }],
+        })
+      );
+
+      const config = loadConfig(configFile);
+      expect(config.servers[0]?.rootDir).toBe(realpathSync(workspace));
+    });
+
+    it('collapses the macOS /tmp alias to /private/tmp', async () => {
+      if (!existsSync('/tmp')) return;
+      process.env.CCLSP_CONFIG_PATH = '';
+      const configFile = join(testDir, 'tmp-alias.json');
+      await writeFile(
+        configFile,
+        JSON.stringify({
+          servers: [{ extensions: ['clj'], command: ['clojure-lsp'], rootDir: '/tmp' }],
+        })
+      );
+
+      const config = loadConfig(configFile);
+      expect(config.servers[0]?.rootDir).toBe(realpathSync('/tmp'));
     });
 
     it('throws when config file does not exist', () => {

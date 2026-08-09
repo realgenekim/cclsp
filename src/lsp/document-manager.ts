@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { logger } from '../logger.js';
 import { pathToUri } from '../utils.js';
@@ -15,6 +16,7 @@ import type { JsonRpcTransport } from './json-rpc.js';
 export class DocumentManager {
   private readonly openFiles = new Set<string>();
   private readonly fileVersions = new Map<string, number>();
+  private readonly fileHashes = new Map<string, string>();
 
   constructor(private readonly transport: JsonRpcTransport) {}
 
@@ -23,15 +25,46 @@ export class DocumentManager {
    * If not open, reads the file, sends textDocument/didOpen, and returns true.
    */
   async ensureOpen(filePath: string): Promise<boolean> {
+    const wasOpen = this.openFiles.has(filePath);
+    await this.synchronize(filePath);
+    return !wasOpen;
+  }
+
+  /**
+   * Synchronize the current file bytes to the server and return their proof.
+   * JSON-RPC ordering guarantees that a following request observes this
+   * didOpen/didChange notification first.
+   */
+  async synchronize(filePath: string): Promise<{ sourceSha256: string; version: number }> {
+    const bytes = readFileSync(filePath);
+    const fileContent = bytes.toString('utf-8');
+    const sourceSha256 = createHash('sha256').update(bytes).digest('hex');
+
     if (this.openFiles.has(filePath)) {
-      logger.debug(`[DEBUG ensureOpen] File already open: ${filePath}\n`);
-      return false;
+      if (this.fileHashes.get(filePath) !== sourceSha256) {
+        this.sendChange(filePath, fileContent);
+        this.fileHashes.set(filePath, sourceSha256);
+        this.transport.recordDocumentSync(
+          filePath,
+          'change',
+          sourceSha256,
+          this.getVersion(filePath)
+        );
+      } else {
+        logger.debug(`[DEBUG synchronize] File already current: ${filePath}\n`);
+        this.transport.recordDocumentSync(
+          filePath,
+          'current',
+          sourceSha256,
+          this.getVersion(filePath)
+        );
+      }
+      return { sourceSha256, version: this.getVersion(filePath) };
     }
 
     logger.debug(`[DEBUG ensureOpen] Opening file: ${filePath}\n`);
 
     try {
-      const fileContent = readFileSync(filePath, 'utf-8');
       const uri = pathToUri(filePath);
       const languageId = getLanguageId(filePath);
 
@@ -50,12 +83,19 @@ export class DocumentManager {
 
       this.openFiles.add(filePath);
       this.fileVersions.set(filePath, 1);
+      this.fileHashes.set(filePath, sourceSha256);
+      this.transport.recordDocumentSync(filePath, 'open', sourceSha256, 1);
       logger.debug(`[DEBUG ensureOpen] File opened successfully: ${filePath}\n`);
-      return true;
+      return { sourceSha256, version: 1 };
     } catch (error) {
       logger.debug(`[DEBUG ensureOpen] Failed to open file ${filePath}: ${error}\n`);
       throw error;
     }
+  }
+
+  /** Hash the current disk bytes without changing the server snapshot. */
+  currentSourceSha256(filePath: string): string {
+    return createHash('sha256').update(readFileSync(filePath)).digest('hex');
   }
 
   /**

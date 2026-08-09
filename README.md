@@ -68,6 +68,7 @@ First run takes ~10-30s for the LSP server to index (cached after that).
 | `find_definition` | Jump to where a symbol is defined |
 | `find_references` | Find all usages, with enclosing symbols and structured locations |
 | `resolve_var_surface` | Resolve one fully qualified Clojure Var to its definition and owner-enriched references |
+| `resolve_var_surfaces` | Resolve up to four related anchored Vars as one ordered semantic audit |
 | `find_workspace_symbols` | Search symbols by name pattern |
 | `get_hover` | Type info + docstrings |
 | `get_diagnostics` | Errors/warnings for a file |
@@ -79,7 +80,8 @@ First run takes ~10-30s for the LSP server to index (cached after that).
 | `rename_symbol_strict` | Rename at exact position |
 | `get_code_actions` | List available code actions at a position/range |
 | `apply_code_action` | Apply a code action by title |
-| `restart_server` | Restart LSP if it gets stuck |
+| `inspect_runtime` | Inspect bounded server, workspace, LSP, queue, and outstanding-request state |
+| `restart_server` | Restart or reinitialize one exact workspace LSP |
 
 `find_references`, `get_incoming_calls`, and `get_outgoing_calls` return compact
 text for people and structured content for agents. Reference results name the
@@ -97,6 +99,37 @@ semantic surface for one Clojure Var. Supply `var` as `namespace/name`. The
 operation refuses zero or multiple workspace definitions instead of guessing.
 Its compact text is for transcripts. Its structured result is the handoff to a
 lossless source tool such as clj-surgeon.
+
+In a multi-project server, also supply the caller's `workspace_root`. Each
+Clojure server may declare project-relative `sourceRoots`. cclsp maps the Var's
+namespace to `.clj`, `.cljc`, and `.cljs` candidates and queries only matching
+workspaces. The result separates `requested_workspace_root` from
+`authoritative_workspace_root` and records the selection plus every queried
+outcome. If any configured Clojure workspace lacks source-root metadata, cclsp
+uses the all-configured fallback. It never claims uniqueness from a partial
+workspace search.
+
+When a lossless source reader already knows the definition, include its exact
+`source_anchor` instead of repeating fuzzy workspace-symbol discovery. Use
+`resolve_var_surfaces` for one architectural question involving up to four
+ordered anchored Vars. Every result is complete or contains its own typed
+refusal. A document-symbol timeout recovers only the exact workspace: cclsp
+waits for the old process to exit, initializes its replacement, retries once,
+and returns the old/new sessions and PIDs in `semantic_recovery`.
+
+Use `inspect_runtime` before reading logs or inspecting processes. With no
+arguments it returns the server instance and all configured workspace
+summaries. Add `workspace_root` for one workspace or `request_id` for one
+active or queued semantic request. The compact result stays transcript-sized;
+structured content includes the config hash, LSP session, child PID,
+initialization state, outstanding JSON-RPC calls, semantic queue, recoveries,
+and last initialization error.
+
+`/healthz` binds readiness to the stateful runtime generation. It returns 503
+with `runtime_current=false` and `restart_required=true` when core LSP source
+changed after the live runtime was constructed. A root-scoped `restart_server`
+can also initialize a configured workspace whose failed child is no longer
+running; success waits for the replacement initialization barrier.
 
 ### `execute_command` (new in this fork)
 
@@ -186,12 +219,14 @@ Code actions work with any LSP server — the available actions depend on what t
     {
       "extensions": ["clj", "cljs", "cljc", "edn"],
       "command": ["clojure-lsp"],
-      "rootDir": "/path/to/project-a"
+      "rootDir": "/path/to/project-a",
+      "sourceRoots": ["src", "test", "dev"]
     },
     {
       "extensions": ["clj", "cljs", "cljc", "edn"],
       "command": ["clojure-lsp"],
-      "rootDir": "/path/to/project-b"
+      "rootDir": "/path/to/project-b",
+      "sourceRoots": ["src", "test"]
     },
     {
       "extensions": ["ts", "tsx", "js", "jsx"],
@@ -207,8 +242,12 @@ Code actions work with any LSP server — the available actions depend on what t
 - `extensions`: Array of file extensions this server handles
 - `command`: Command array to spawn the LSP server
 - `rootDir`: Working directory for the LSP server (optional, defaults to `.`)
+- `sourceRoots`: Project-relative Clojure source roots used to shortlist the
+  workspace for fully qualified Var resolution. Omit to require the safe
+  all-configured fallback.
 - `restartInterval`: Auto-restart interval in minutes (optional)
-- `requestTimeout`: Default timeout for LSP requests in milliseconds (optional, default: 30000)
+- `requestTimeout`: Interactive LSP request timeout in milliseconds (optional, default: 30000)
+- `initializationTimeout`: Cold LSP initialization timeout in milliseconds (optional, defaults to `requestTimeout`)
 - `initializationOptions`: LSP server initialization options (optional)
 
 ### Alternative: setup wizard
@@ -241,6 +280,11 @@ make status      # loopback health proof
 loopback Streamable HTTP entrance stable while TypeScript changes reload. The
 MCP client reconnects after a reload; the coding-agent process does not need to
 restart. Use the ordinary no-argument command for the original stdio MCP.
+
+The service environment must include every project tool that its language
+servers invoke. For Clojure, that includes both `clojure-lsp` and `clojure`.
+When launchd or another supervisor starts cclsp, pass the invoking shell's PATH
+instead of relying on the supervisor's minimal default.
 
 ## Credits
 

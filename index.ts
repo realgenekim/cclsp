@@ -35,6 +35,7 @@ async function main() {
     const runtime = await startHttpServer({
       host: option('--host', '127.0.0.1'),
       port: Number.parseInt(option('--port', '7890'), 10),
+      preload: args.includes('--preload'),
     });
     logger.info(`CCLSP Server running at ${runtime.mcpUrl}\n`);
     const stop = async () => {

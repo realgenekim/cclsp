@@ -134,6 +134,9 @@ describe('JsonRpcTransport', () => {
       const promise = transport.sendRequest('slow/method', {}, 50);
 
       expect(promise).rejects.toThrow('LSP request timeout: slow/method (50ms)');
+      await promise.catch(() => undefined);
+      const cancellation = mock.stdinData.find((frame) => frame.includes('$/cancelRequest'));
+      expect(cancellation).toContain('"params":{"id":1}');
     });
 
     it('assigns unique IDs to each request', () => {

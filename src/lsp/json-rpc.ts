@@ -8,6 +8,12 @@ import type { LSPMessage } from './types.js';
  */
 export type MessageHandler = (message: LSPMessage) => void;
 
+export type JsonRpcContext = {
+  sessionId?: string;
+  workspaceRoot?: string;
+  childPid?: number;
+};
+
 /**
  * JSON-RPC 2.0 transport over stdio with Content-Length framing.
  *
@@ -23,15 +29,69 @@ export class JsonRpcTransport {
   private nextId = 1;
   private pendingRequests: Map<
     number,
-    { resolve: (value: unknown) => void; reject: (reason?: unknown) => void }
+    {
+      method: string;
+      startedAt: number;
+      resolve: (value: unknown) => void;
+      reject: (reason?: unknown) => void;
+    }
   > = new Map();
   private buffer = '';
 
   constructor(
     private readonly process: ChildProcess,
-    private readonly onMessage: MessageHandler
+    private readonly onMessage: MessageHandler,
+    private readonly context: JsonRpcContext = {}
   ) {
     this.setupStdoutHandler();
+  }
+
+  private event(event: string, details: Record<string, unknown>): Record<string, unknown> {
+    return {
+      event,
+      timestamp: new Date().toISOString(),
+      lsp_session: this.context.sessionId ?? null,
+      workspace_root: this.context.workspaceRoot ?? null,
+      child_pid: this.context.childPid ?? null,
+      ...details,
+    };
+  }
+
+  private outstanding(): Array<{ id: number; method: string; elapsed_ms: number }> {
+    const now = Date.now();
+    return [...this.pendingRequests.entries()].map(([id, request]) => ({
+      id,
+      method: request.method,
+      elapsed_ms: now - request.startedAt,
+    }));
+  }
+
+  getStatus(): {
+    outstanding_count: number;
+    outstanding_requests: Array<{ id: number; method: string; elapsed_ms: number }>;
+  } {
+    const outstandingRequests = this.outstanding();
+    return {
+      outstanding_count: outstandingRequests.length,
+      outstanding_requests: outstandingRequests,
+    };
+  }
+
+  recordDocumentSync(
+    filePath: string,
+    action: 'open' | 'change' | 'current',
+    sourceSha256: string,
+    version: number
+  ): void {
+    const message = this.event('lsp_document_sync', {
+      file: filePath,
+      action,
+      source_sha256: sourceSha256,
+      version,
+    });
+    const line = `${JSON.stringify(message)}\n`;
+    if (action === 'current') logger.debug(line);
+    else logger.info(line);
   }
 
   /**
@@ -79,7 +139,7 @@ export class JsonRpcTransport {
    */
   private handleIncoming(message: LSPMessage): void {
     // Response correlation: match responses to pending requests
-    if (message.id && this.pendingRequests.has(message.id)) {
+    if (typeof message.id === 'number' && this.pendingRequests.has(message.id)) {
       const request = this.pendingRequests.get(message.id);
       if (!request) return;
       const { resolve, reject } = request;
@@ -113,6 +173,7 @@ export class JsonRpcTransport {
    */
   sendRequest(method: string, params: unknown, timeout = 30000): Promise<unknown> {
     const id = this.nextId++;
+    const startedAt = Date.now();
     const message: LSPMessage = {
       jsonrpc: '2.0',
       id,
@@ -123,19 +184,66 @@ export class JsonRpcTransport {
     return new Promise((resolve, reject) => {
       const timeoutId = setTimeout(() => {
         this.pendingRequests.delete(id);
+        this.sendNotification('$/cancelRequest', { id });
+        logger.warn(
+          `${JSON.stringify(
+            this.event('lsp_request_timeout', {
+              request_id: id,
+              method,
+              timeout_ms: timeout,
+              elapsed_ms: Date.now() - startedAt,
+              outstanding_requests: this.outstanding(),
+            })
+          )}\n`
+        );
         reject(new Error(`LSP request timeout: ${method} (${timeout}ms)`));
       }, timeout);
 
       this.pendingRequests.set(id, {
+        method,
+        startedAt,
         resolve: (value: unknown) => {
           clearTimeout(timeoutId);
+          const elapsed = Date.now() - startedAt;
+          const line = `${JSON.stringify(
+            this.event('lsp_request_complete', {
+              request_id: id,
+              method,
+              elapsed_ms: elapsed,
+              outstanding_count: this.pendingRequests.size,
+            })
+          )}\n`;
+          if (elapsed >= 1000) logger.info(line);
+          else logger.debug(line);
           resolve(value);
         },
         reject: (reason?: unknown) => {
           clearTimeout(timeoutId);
+          logger.warn(
+            `${JSON.stringify(
+              this.event('lsp_request_failed', {
+                request_id: id,
+                method,
+                elapsed_ms: Date.now() - startedAt,
+                reason: reason instanceof Error ? reason.message : String(reason),
+                outstanding_count: this.pendingRequests.size,
+              })
+            )}\n`
+          );
           reject(reason);
         },
       });
+
+      logger.debug(
+        `${JSON.stringify(
+          this.event('lsp_request_start', {
+            request_id: id,
+            method,
+            timeout_ms: timeout,
+            outstanding_count: this.pendingRequests.size,
+          })
+        )}\n`
+      );
 
       this.sendMessage(message);
     });

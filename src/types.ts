@@ -2,9 +2,11 @@ export interface LSPServerConfig {
   extensions: string[];
   command: string[];
   rootDir?: string;
+  sourceRoots?: string[]; // project-relative source roots used to shortlist namespace ownership
   restartInterval?: number; // in minutes, optional auto-restart interval
   initializationOptions?: unknown; // LSP initialization options
-  requestTimeout?: number; // in milliseconds, default timeout for LSP requests (default: 30000)
+  initializationTimeout?: number; // initialization timeout in milliseconds (default: requestTimeout or 30000)
+  requestTimeout?: number; // interactive LSP request timeout in milliseconds (default: 30000)
 }
 
 export interface Config {

@@ -14,14 +14,17 @@ let TEST_DIR: string;
 
 function createMockTransport(): JsonRpcTransport & {
   sendNotification: ReturnType<typeof jest.fn>;
+  recordDocumentSync: ReturnType<typeof jest.fn>;
 } {
   return {
     sendRequest: jest.fn(),
     sendMessage: jest.fn(),
     sendNotification: jest.fn(),
     rejectAllPending: jest.fn(),
+    recordDocumentSync: jest.fn(),
   } as unknown as JsonRpcTransport & {
     sendNotification: ReturnType<typeof jest.fn>;
+    recordDocumentSync: ReturnType<typeof jest.fn>;
   };
 }
 
@@ -55,6 +58,12 @@ describe('DocumentManager', () => {
           text: 'const x = 1;',
         }),
       });
+      expect(transport.recordDocumentSync).toHaveBeenCalledWith(
+        filePath,
+        'open',
+        expect.stringMatching(/^[0-9a-f]{64}$/),
+        1
+      );
     });
 
     it('returns false and does not re-send for already open file', async () => {
@@ -66,6 +75,34 @@ describe('DocumentManager', () => {
 
       expect(result).toBe(false);
       expect(transport.sendNotification).toHaveBeenCalledTimes(1);
+      expect(transport.recordDocumentSync).toHaveBeenLastCalledWith(
+        filePath,
+        'current',
+        expect.stringMatching(/^[0-9a-f]{64}$/),
+        1
+      );
+    });
+
+    it('sends didChange when an open file changes on disk', async () => {
+      const filePath = join(TEST_DIR, 'test.ts');
+      await writeFile(filePath, 'const x = 1;');
+      await manager.ensureOpen(filePath);
+
+      await writeFile(filePath, 'const x = 2;');
+      const result = await manager.ensureOpen(filePath);
+
+      expect(result).toBe(false);
+      expect(transport.sendNotification).toHaveBeenLastCalledWith('textDocument/didChange', {
+        textDocument: expect.objectContaining({ version: 2 }),
+        contentChanges: [{ text: 'const x = 2;' }],
+      });
+      expect(transport.recordDocumentSync).toHaveBeenLastCalledWith(
+        filePath,
+        'change',
+        expect.stringMatching(/^[0-9a-f]{64}$/),
+        2
+      );
+      expect(manager.currentSourceSha256(filePath)).toHaveLength(64);
     });
 
     it('throws when file does not exist', async () => {

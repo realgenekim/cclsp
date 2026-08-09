@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, jest, spyOn } from 'bun:test';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { LSPClient } from './lsp-client.js';
+import { join, resolve } from 'node:path';
+import { LSPClient, terminateLspProcess } from './lsp-client.js';
 import * as operations from './lsp/operations.js';
 import { pathToUri, uriToPath } from './utils.js';
 
@@ -41,6 +42,8 @@ function createMockDiagnosticsCache(initial?: Map<string, unknown[]>) {
 function createMockDocumentManager() {
   return {
     ensureOpen: jest.fn().mockResolvedValue(false),
+    synchronize: jest.fn().mockResolvedValue({ sourceSha256: 'a'.repeat(64), version: 1 }),
+    currentSourceSha256: jest.fn().mockReturnValue('a'.repeat(64)),
     sendChange: jest.fn(),
     isOpen: jest.fn().mockReturnValue(false),
     getVersion: jest.fn().mockReturnValue(0),
@@ -139,6 +142,127 @@ describe('LSPClient', () => {
   it('should create LSPClient with valid config file', () => {
     const client = new LSPClient(TEST_CONFIG_PATH);
     expect(client).toBeDefined();
+  });
+
+  it('waits for LSP initialization before synchronizing semantic source', async () => {
+    const client = new LSPClient(TEST_CONFIG_PATH);
+    let finishInitialization!: () => void;
+    const initializationPromise = new Promise<void>((resolveInitialization) => {
+      finishInitialization = resolveInitialization;
+    });
+    const documentManager = createMockDocumentManager();
+    const serverState = {
+      initializationPromise,
+      sessionId: 'lsp-initialization-order',
+      config: { rootDir: TEST_DIR },
+      documentManager,
+    };
+    const getServerSpy = spyOn(
+      client as unknown as LSPClientInternal,
+      'getServer'
+    ).mockResolvedValue(serverState);
+
+    const pending = client.synchronizeSemanticFiles(MOCK_TEST_TS, [MOCK_TEST_TS]);
+    await Promise.resolve();
+    expect(documentManager.synchronize).not.toHaveBeenCalled();
+
+    finishInitialization();
+    const proof = await pending;
+    expect(documentManager.synchronize).toHaveBeenCalledTimes(1);
+    expect(proof.lspSession).toBe('lsp-initialization-order');
+
+    getServerSpy.mockRestore();
+  });
+
+  it('lists only canonical configured workspace roots for one extension', async () => {
+    const cljRoot = join(TEST_DIR, 'clj-project');
+    const secondCljRoot = join(TEST_DIR, 'second-clj-project');
+    const tsRoot = join(TEST_DIR, 'ts-project');
+    for (const root of [cljRoot, secondCljRoot, tsRoot]) mkdirSync(root, { recursive: true });
+    await writeFile(
+      TEST_CONFIG_PATH,
+      JSON.stringify({
+        servers: [
+          { extensions: ['clj', 'cljc'], command: ['clojure-lsp'], rootDir: cljRoot },
+          { extensions: ['clj'], command: ['clojure-lsp'], rootDir: secondCljRoot },
+          { extensions: ['ts'], command: ['typescript-language-server'], rootDir: tsRoot },
+          { extensions: ['clj'], command: ['clojure-lsp'], rootDir: cljRoot },
+        ],
+      })
+    );
+    const client = new LSPClient(TEST_CONFIG_PATH);
+
+    expect(client.configuredWorkspaceRootsForExtension('.clj')).toEqual(
+      [realpathSync(cljRoot), realpathSync(secondCljRoot)].sort()
+    );
+    expect(client.configuredWorkspaceRootsForExtension('ts')).toEqual([realpathSync(tsRoot)]);
+  });
+
+  it('shortlists the configured workspace whose source roots contain a namespace file', async () => {
+    const callerRoot = join(TEST_DIR, 'server2');
+    const siblingRoot = join(TEST_DIR, 'sibling-service');
+    const definitionFile = join(siblingRoot, 'src', 'sample', 'storage.clj');
+    mkdirSync(callerRoot, { recursive: true });
+    mkdirSync(join(siblingRoot, 'src', 'sample'), { recursive: true });
+    writeFileSync(definitionFile, '(ns sample.storage)\n(defn start [] :started)\n');
+    await writeFile(
+      TEST_CONFIG_PATH,
+      JSON.stringify({
+        servers: [
+          {
+            extensions: ['clj'],
+            command: ['clojure-lsp'],
+            rootDir: callerRoot,
+            sourceRoots: ['src', 'test'],
+          },
+          {
+            extensions: ['clj'],
+            command: ['clojure-lsp'],
+            rootDir: siblingRoot,
+            sourceRoots: ['src', 'test'],
+          },
+        ],
+      })
+    );
+    const client = new LSPClient(TEST_CONFIG_PATH);
+
+    expect(client.configuredWorkspaceCandidatesForNamespace('clj', 'sample/storage')).toEqual({
+      roots: [realpathSync(siblingRoot)],
+      files: [realpathSync(definitionFile)],
+      metadata_complete: true,
+      configured_root_count: 2,
+    });
+  });
+
+  it('marks a namespace shortlist incomplete when any configured workspace lacks source roots', async () => {
+    const callerRoot = join(TEST_DIR, 'caller-without-metadata');
+    const siblingRoot = join(TEST_DIR, 'sibling-with-metadata');
+    const definitionFile = join(siblingRoot, 'src', 'sample', 'core.cljc');
+    mkdirSync(callerRoot, { recursive: true });
+    mkdirSync(join(siblingRoot, 'src', 'sample'), { recursive: true });
+    writeFileSync(definitionFile, '(ns sample.core)\n(def target :found)\n');
+    await writeFile(
+      TEST_CONFIG_PATH,
+      JSON.stringify({
+        servers: [
+          { extensions: ['clj'], command: ['clojure-lsp'], rootDir: callerRoot },
+          {
+            extensions: ['clj'],
+            command: ['clojure-lsp'],
+            rootDir: siblingRoot,
+            sourceRoots: ['src'],
+          },
+        ],
+      })
+    );
+    const client = new LSPClient(TEST_CONFIG_PATH);
+
+    expect(client.configuredWorkspaceCandidatesForNamespace('clj', 'sample/core')).toEqual({
+      roots: [realpathSync(siblingRoot)],
+      files: [realpathSync(definitionFile)],
+      metadata_complete: false,
+      configured_root_count: 2,
+    });
   });
 
   describe('preloadServers', () => {
@@ -638,6 +762,49 @@ describe('LSPClient', () => {
   });
 
   describe('restartServers', () => {
+    it('does not start the replacement until the old LSP process exits', async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 101,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        kill: jest.fn((signal: NodeJS.Signals) => {
+          queueMicrotask(() => {
+            child.signalCode = signal;
+            child.emit('exit', null, signal);
+          });
+          return true;
+        }),
+      });
+
+      const result = await terminateLspProcess(child as never, 50, 50);
+
+      expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+      expect(result.previousExit).toBe('graceful');
+    });
+
+    it('forces a wedged LSP process to exit before replacement', async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 102,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        kill: jest.fn((signal: NodeJS.Signals) => {
+          if (signal === 'SIGKILL') {
+            queueMicrotask(() => {
+              child.signalCode = signal;
+              child.emit('exit', null, signal);
+            });
+          }
+          return true;
+        }),
+      });
+
+      const result = await terminateLspProcess(child as never, 1, 50);
+
+      expect(child.kill).toHaveBeenNthCalledWith(1, 'SIGTERM');
+      expect(child.kill).toHaveBeenNthCalledWith(2, 'SIGKILL');
+      expect(result.previousExit).toBe('forced');
+    });
+
     it('should handle restart request for non-existent extensions', async () => {
       const client = new LSPClient(TEST_CONFIG_PATH);
       const result = await client.restartServers(['xyz']);
@@ -656,6 +823,40 @@ describe('LSPClient', () => {
       expect(result.restarted).toHaveLength(0);
       expect(result.failed).toHaveLength(0);
       expect(result.message).toBe('No LSP servers are currently running');
+    });
+
+    it('starts the exact configured workspace when its failed server is no longer running', async () => {
+      const client = new LSPClient(TEST_CONFIG_PATH);
+      const serverManager = (client as any).serverManager;
+      const configuredRoot = resolve('.');
+      const getServerSpy = spyOn(serverManager, 'getServer').mockResolvedValue({
+        sessionId: 'lsp-recovered',
+        process: { pid: 303, kill: jest.fn() },
+        initialized: true,
+        initializationPromise: Promise.resolve(),
+        documentManager: createMockDocumentManager(),
+        startTime: Date.now(),
+        config: {
+          extensions: ['ts', 'js', 'tsx', 'jsx'],
+          command: ['npx', '--', 'typescript-language-server', '--stdio'],
+          rootDir: '.',
+        },
+      });
+
+      const result = await client.restartServers(undefined, configuredRoot, 'recover failed init');
+
+      expect(result.success).toBe(true);
+      expect(result.restarted).toHaveLength(1);
+      expect(result.workspaceRecoveries).toEqual([
+        expect.objectContaining({
+          workspace_root: configuredRoot,
+          previous_session: null,
+          current_session: 'lsp-recovered',
+          previous_exit: 'not-running',
+        }),
+      ]);
+      expect(getServerSpy).toHaveBeenCalledTimes(1);
+      getServerSpy.mockRestore();
     });
 
     it('should restart servers for specific extensions', async () => {
@@ -694,6 +895,90 @@ describe('LSPClient', () => {
       expect(mockServerState.process.kill).toHaveBeenCalled();
       expect(getServerSpy).toHaveBeenCalledWith(mockServerState.config);
 
+      getServerSpy.mockRestore();
+    });
+
+    it('does not report a restart ready before replacement initialization completes', async () => {
+      const client = new LSPClient(TEST_CONFIG_PATH);
+      const serverManager = (client as any).serverManager;
+      const config = {
+        extensions: ['clj'],
+        command: ['clojure-lsp'],
+        rootDir: resolve('/tmp/cclsp-restart-initialization-barrier'),
+      };
+      const oldState = {
+        sessionId: 'lsp-old',
+        process: { pid: 201, exitCode: null, signalCode: null, kill: jest.fn() },
+        config,
+        restartTimer: undefined,
+      };
+      serverManager.getRunningServers().set(JSON.stringify(config), oldState);
+      let initializeReplacement!: () => void;
+      const initializationPromise = new Promise<void>((resolveInitialization) => {
+        initializeReplacement = resolveInitialization;
+      });
+      spyOn(serverManager, 'getServer').mockResolvedValue({
+        sessionId: 'lsp-new',
+        process: { pid: 202, kill: jest.fn() },
+        initialized: false,
+        initializationPromise,
+        documentManager: createMockDocumentManager(),
+        startTime: Date.now(),
+        config,
+      });
+
+      let completed = false;
+      const restarting = client.restartServers(undefined, config.rootDir).then((result) => {
+        completed = true;
+        return result;
+      });
+      await Promise.resolve();
+      expect(completed).toBe(false);
+
+      initializeReplacement();
+      const result = await restarting;
+      expect(result.success).toBe(true);
+      expect(result.workspaceRecoveries[0]).toMatchObject({
+        previous_session: 'lsp-old',
+        current_session: 'lsp-new',
+      });
+    });
+
+    it('should restart only the exact requested workspace root', async () => {
+      const client = new LSPClient(TEST_CONFIG_PATH);
+      const serverManager = (client as any).serverManager;
+      const rootA = resolve('/tmp/cclsp-workspace-a');
+      const rootB = resolve('/tmp/cclsp-workspace-b');
+      const state = (rootDir: string) => ({
+        process: { kill: jest.fn() },
+        config: {
+          extensions: ['clj'],
+          command: ['clojure-lsp'],
+          rootDir,
+        },
+        restartTimer: undefined,
+      });
+      const serverA = state(rootA);
+      const serverB = state(rootB);
+      const serversMap = serverManager.getRunningServers();
+      serversMap.set(JSON.stringify(serverA.config), serverA);
+      serversMap.set(JSON.stringify(serverB.config), serverB);
+      const getServerSpy = spyOn(serverManager, 'getServer').mockResolvedValue({
+        process: { kill: jest.fn() },
+        initialized: true,
+        initializationPromise: Promise.resolve(),
+        documentManager: createMockDocumentManager(),
+        startTime: Date.now(),
+        config: serverA.config,
+      });
+
+      const result = await client.restartServers(undefined, rootA);
+
+      expect(result.success).toBe(true);
+      expect(result.restarted).toHaveLength(1);
+      expect(serverA.process.kill).toHaveBeenCalledTimes(1);
+      expect(serverB.process.kill).not.toHaveBeenCalled();
+      expect(getServerSpy).toHaveBeenCalledWith(serverA.config);
       getServerSpy.mockRestore();
     });
 

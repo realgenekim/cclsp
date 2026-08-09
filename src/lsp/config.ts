@@ -1,6 +1,21 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { logger } from '../logger.js';
 import type { Config } from './types.js';
+
+function canonicalizeWorkspaceRoots(config: Config): Config {
+  return {
+    ...config,
+    servers: config.servers.map((server) => {
+      if (!server.rootDir) return server;
+      const absoluteRoot = resolve(server.rootDir);
+      return {
+        ...server,
+        rootDir: existsSync(absoluteRoot) ? realpathSync(absoluteRoot) : absoluteRoot,
+      };
+    }),
+  };
+}
 
 /**
  * Load configuration from CCLSP_CONFIG_PATH env var or the given configPath.
@@ -19,7 +34,7 @@ export function loadConfig(configPath?: string): Config {
 
     try {
       const configData = readFileSync(process.env.CCLSP_CONFIG_PATH, 'utf-8');
-      const config: Config = JSON.parse(configData);
+      const config = canonicalizeWorkspaceRoots(JSON.parse(configData) as Config);
       logger.info(`Loaded ${config.servers.length} server configurations from env\n`);
       return config;
     } catch (error) {
@@ -38,7 +53,7 @@ export function loadConfig(configPath?: string): Config {
   try {
     logger.info(`Loading config from file: ${configPath}\n`);
     const configData = readFileSync(configPath, 'utf-8');
-    const config: Config = JSON.parse(configData);
+    const config = canonicalizeWorkspaceRoots(JSON.parse(configData) as Config);
     logger.info(`Loaded ${config.servers.length} server configurations\n`);
     return config;
   } catch (error) {

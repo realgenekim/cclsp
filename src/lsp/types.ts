@@ -37,7 +37,7 @@ import type { Diagnostic, LSPError, LSPServerConfig } from '../types.js';
  */
 export interface LSPMessage {
   jsonrpc: string;
-  id?: number;
+  id?: number | string;
   method?: string;
   params?: unknown;
   result?: unknown;
@@ -53,20 +53,34 @@ export interface LSPMessage {
  * (no imports from sibling lsp/ modules that import back from here).
  */
 export interface ServerState {
+  sessionId: string;
   process: ChildProcess;
   transport: {
     sendRequest(method: string, params: unknown, timeout?: number): Promise<unknown>;
     sendMessage(message: LSPMessage): void;
     sendNotification(method: string, params: unknown): void;
     rejectAllPending(reason: string): void;
+    recordDocumentSync(
+      filePath: string,
+      action: 'open' | 'change' | 'current',
+      sourceSha256: string,
+      version: number
+    ): void;
+    getStatus(): {
+      outstanding_count: number;
+      outstanding_requests: Array<{ id: number; method: string; elapsed_ms: number }>;
+    };
   };
   documentManager: {
     ensureOpen(filePath: string): Promise<boolean>;
+    synchronize(filePath: string): Promise<{ sourceSha256: string; version: number }>;
+    currentSourceSha256(filePath: string): string;
     sendChange(filePath: string, text: string): void;
     isOpen(filePath: string): boolean;
     getVersion(filePath: string): number;
   };
   initialized: boolean;
+  initializationError?: string;
   initializationPromise: Promise<void>;
   startTime: number;
   config: LSPServerConfig;

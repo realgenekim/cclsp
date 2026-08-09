@@ -5,6 +5,7 @@ import {
   type ToolAnnotations,
 } from '@modelcontextprotocol/sdk/types.js';
 import type { LSPClient } from '../lsp-client.js';
+import { updateMcpRequestPhase } from '../mcp-request-context.js';
 
 export const READ_ONLY_TOOL_ANNOTATIONS = {
   readOnlyHint: true,
@@ -49,7 +50,10 @@ export function registerTools(server: Server, tools: ToolDefinition[], client: L
       if (!tool) {
         throw new Error(`Unknown tool: ${name}`);
       }
-      return await tool.handler(args as Record<string, unknown>, client);
+      updateMcpRequestPhase('tool-handler');
+      const result = await tool.handler(args as Record<string, unknown>, client);
+      updateMcpRequestPhase('response-normalization');
+      return result;
     } catch (error) {
       return {
         content: [

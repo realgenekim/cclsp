@@ -1,4 +1,6 @@
 import { type ChildProcess, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
 import { logger } from '../logger.js';
 import { pathToUri } from '../utils.js';
 import { VERSION } from '../version.js';
@@ -28,6 +30,10 @@ import type {
 export class ServerManager {
   private readonly servers: Map<string, ServerState> = new Map();
   private readonly serversStarting: Map<string, Promise<ServerState>> = new Map();
+  private readonly initializationFailures = new Map<
+    string,
+    { at: string; reason: string; child_pid: number | null }
+  >();
 
   /**
    * Get or start a server for the given config.
@@ -80,6 +86,29 @@ export class ServerManager {
     return this.servers;
   }
 
+  getInitializationFailures(): Map<
+    string,
+    { at: string; reason: string; child_pid: number | null }
+  > {
+    return this.initializationFailures;
+  }
+
+  /** Stop only servers whose exact configuration is no longer present. */
+  retainConfigurations(configurations: LSPServerConfig[]): string[] {
+    const retained = new Set(configurations.map((configuration) => JSON.stringify(configuration)));
+    const removed: string[] = [];
+
+    for (const [key, serverState] of this.servers.entries()) {
+      if (retained.has(key)) continue;
+      this.servers.delete(key);
+      if (serverState.restartTimer) clearTimeout(serverState.restartTimer);
+      serverState.process.kill();
+      removed.push(serverState.config.rootDir ?? serverState.config.command.join(' '));
+    }
+
+    return removed;
+  }
+
   /**
    * Terminate all running servers and clean up resources.
    */
@@ -108,9 +137,14 @@ export class ServerManager {
     });
 
     let initializationResolve: (() => void) | undefined;
-    const initializationPromise = new Promise<void>((resolve) => {
+    let initializationReject: ((reason?: unknown) => void) | undefined;
+    const initializationPromise = new Promise<void>((resolve, reject) => {
       initializationResolve = resolve;
+      initializationReject = reject;
     });
+    // Preloading starts servers before an operation awaits this promise. Mark
+    // the rejection handled here while preserving rejection for later awaits.
+    void initializationPromise.catch(() => undefined);
 
     // Auto-detect adapter for this server
     const adapter = adapterRegistry.getAdapter(serverConfig);
@@ -120,21 +154,34 @@ export class ServerManager {
       );
     }
 
+    const sessionId = `lsp-${randomUUID()}`;
+
     // Create transport with message handler for non-response messages
-    const transport = new JsonRpcTransport(childProcess, (message: LSPMessage) => {
-      this.handleMessage(message, serverState);
-    });
+    const transport = new JsonRpcTransport(
+      childProcess,
+      (message: LSPMessage) => {
+        this.handleMessage(message, serverState);
+      },
+      {
+        sessionId,
+        workspaceRoot: resolve(serverConfig.rootDir ?? process.cwd()),
+        childPid: childProcess.pid,
+      }
+    );
 
     const documentManager = new DocumentManager(transport);
     const diagnosticsCache = new DiagnosticsCache();
 
     const defaultTimeout = serverConfig.requestTimeout ?? 30000;
+    const initializationTimeout = serverConfig.initializationTimeout ?? defaultTimeout;
 
     const serverState: ServerState = {
+      sessionId,
       process: childProcess,
       transport,
       documentManager,
       initialized: false,
+      initializationError: undefined,
       initializationPromise,
       startTime: Date.now(),
       config: serverConfig,
@@ -274,8 +321,9 @@ export class ServerManager {
     // Fire initialize request in the background — don't block server startup.
     // Individual operations await serverState.initializationPromise before making requests.
     transport
-      .sendRequest('initialize', finalParams, defaultTimeout)
+      .sendRequest('initialize', finalParams, initializationTimeout)
       .then(() => {
+        this.initializationFailures.delete(resolve(serverConfig.rootDir ?? process.cwd()));
         transport.sendNotification('initialized', {});
         logger.debug(
           `[DEBUG startServer] Initialize response received for ${serverConfig.command.join(' ')}, sent initialized notification\n`
@@ -284,6 +332,8 @@ export class ServerManager {
         // to process the initialized notification
         setTimeout(() => {
           serverState.initialized = true;
+          serverState.initializationError = undefined;
+          initializationReject = undefined;
           if (serverState.initializationResolve) {
             serverState.initializationResolve();
             serverState.initializationResolve = undefined;
@@ -291,16 +341,23 @@ export class ServerManager {
         }, 500);
       })
       .catch((error) => {
+        const reason = error instanceof Error ? error.message : String(error);
         logger.error(
           `[DEBUG startServer] Initialize failed for ${serverConfig.command.join(' ')}: ${error}\n`
         );
-        // Mark as initialized anyway so operations can attempt requests
-        // (they may fail, but at least they won't hang forever)
-        serverState.initialized = true;
-        if (serverState.initializationResolve) {
-          serverState.initializationResolve();
-          serverState.initializationResolve = undefined;
-        }
+        serverState.initialized = false;
+        serverState.initializationError = reason;
+        this.initializationFailures.set(resolve(serverConfig.rootDir ?? process.cwd()), {
+          at: new Date().toISOString(),
+          reason,
+          child_pid: childProcess.pid ?? null,
+        });
+        initializationReject?.(new Error(`LSP initialization failed: ${reason}`));
+        initializationReject = undefined;
+        serverState.initializationResolve = undefined;
+        const key = JSON.stringify(serverConfig);
+        this.servers.delete(key);
+        childProcess.kill();
       });
 
     // Set up auto-restart timer if configured
@@ -315,8 +372,12 @@ export class ServerManager {
     if (message.method && serverState) {
       const { adapter } = serverState;
 
+      if (message.id !== undefined && this.handleStandardServerRequest(message, serverState)) {
+        return;
+      }
+
       // Try adapter-specific handlers first for custom requests
-      if (message.id && adapter?.handleRequest) {
+      if (message.id !== undefined && adapter?.handleRequest) {
         adapter
           .handleRequest(message.method, message.params, serverState)
           .then((result) => {
@@ -369,6 +430,51 @@ export class ServerManager {
         }
       }
     }
+  }
+
+  /**
+   * Answer requests that an LSP server is allowed to send to its client.
+   * Leaving one of these requests unanswered can wedge later semantic work
+   * while both processes still appear healthy.
+   */
+  private handleStandardServerRequest(message: LSPMessage, serverState: ServerState): boolean {
+    if (message.id === undefined || !message.method) return false;
+
+    let result: unknown;
+    switch (message.method) {
+      case 'window/workDoneProgress/create':
+      case 'client/registerCapability':
+      case 'client/unregisterCapability':
+        result = null;
+        break;
+      case 'workspace/workspaceFolders': {
+        const root = resolve(serverState.config.rootDir ?? process.cwd());
+        result = [{ name: 'workspace', uri: pathToUri(root) }];
+        break;
+      }
+      case 'workspace/configuration': {
+        const items = (message.params as { items?: unknown[] } | undefined)?.items ?? [];
+        const configuration = serverState.config.initializationOptions ?? {};
+        result = items.map(() => configuration);
+        break;
+      }
+      case 'workspace/applyEdit':
+        result = {
+          applied: false,
+          failureReason: 'cclsp is a read-only LSP client; use its explicit edit tools',
+        };
+        break;
+      default:
+        return false;
+    }
+
+    serverState.transport.sendMessage({
+      jsonrpc: '2.0',
+      id: message.id,
+      result,
+    });
+    logger.debug(`[DEBUG handleMessage] Answered server request ${message.method}\n`);
+    return true;
   }
 
   private setupRestartTimer(serverState: ServerState): void {
