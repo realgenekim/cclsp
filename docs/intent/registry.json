@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "rules": {
+    "ids_are_forever_stable": true,
+    "active_intents_require_code_and_test_witnesses": true,
+    "retire_or_supersede_never_delete": true
+  },
+  "intents": [
+    {
+      "id": "CCLSP-LIFECYCLE-001",
+      "status": "active",
+      "ears": "While a workspace worker is leased, initializing, or serving an outstanding request, when retention pressure or an idle sweep occurs, cclsp shall retain that worker.",
+      "misreadings": [
+        "Age alone makes a worker safe to kill.",
+        "A zero CPU sample proves that no coding agent owns the worker.",
+        "The resident cap permits killing an initializing worker to make immediate room."
+      ],
+      "boundaries": [
+        "four active roots and a fifth waiting root",
+        "request remains outstanding past the idle TTL",
+        "all residents protected when a cold root arrives"
+      ],
+      "tests": ["workspace-pool-protects-live-work", "workspace-lease-fifo"]
+    },
+    {
+      "id": "CCLSP-LIFECYCLE-002",
+      "status": "active",
+      "ears": "While a ready workspace worker has no lease or outstanding request, when its idle age reaches the configured TTL, cclsp shall remove it from the resident pool.",
+      "misreadings": [
+        "TTL begins at process startup rather than last semantic use.",
+        "Only a missing workspace directory can expire a resident worker.",
+        "LRU order may depend on Map insertion order when timestamps tie."
+      ],
+      "boundaries": [
+        "idle age exactly equals TTL",
+        "capacity eviction before TTL",
+        "equal last-use timestamps use canonical CWD as tie-break"
+      ],
+      "tests": ["workspace-pool-expires-idle", "workspace-pool-lru"]
+    },
+    {
+      "id": "CCLSP-LIFECYCLE-003",
+      "status": "active",
+      "ears": "While one workspace initialization is unsettled, when another cold workspace is requested, cclsp shall defer spawning the second child until the first initialization settles.",
+      "misreadings": [
+        "Serializing getServer calls is enough even if initialization continues in the background.",
+        "A failed initializer need not release the next queued workspace.",
+        "Preload is exempt from the initialization limit."
+      ],
+      "boundaries": [
+        "first initialization succeeds",
+        "first initialization fails",
+        "duplicate requests for the same warming root"
+      ],
+      "tests": ["workspace-initialization-is-serialized"]
+    },
+    {
+      "id": "CCLSP-RESOLUTION-001",
+      "status": "active",
+      "ears": "While source-root metadata cannot produce a bounded workspace shortlist, when cross-workspace Var resolution is requested, cclsp shall refuse without starting every configured workspace.",
+      "misreadings": [
+        "Sequentially visiting all roots fixes the fan-out defect.",
+        "Promise.all is safe when each request has a timeout.",
+        "A partial search may be reported as an authoritative not-found answer."
+      ],
+      "boundaries": [
+        "metadata absent",
+        "metadata complete but no candidate file exists",
+        "one exact source-root candidate"
+      ],
+      "tests": ["workspace-resolution-refuses-unbounded-fallback"]
+    },
+    {
+      "id": "CCLSP-OBSERVABILITY-001",
+      "status": "active",
+      "ears": "When runtime inspection reports a configured workspace, cclsp shall identify its canonical CWD and current lease and eviction state.",
+      "misreadings": [
+        "PID and session ID are sufficient recognition aids.",
+        "Configured roots and resident roots may be reported without distinction.",
+        "An idle label is trustworthy without lease and outstanding-request evidence."
+      ],
+      "boundaries": [
+        "cold configured root",
+        "warming resident root",
+        "ready leased and ready evictable roots"
+      ],
+      "tests": ["runtime-status-exposes-cwd-and-pool-state"]
+    }
+  ]
+}

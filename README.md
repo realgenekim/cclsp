@@ -106,8 +106,11 @@ namespace to `.clj`, `.cljc`, and `.cljs` candidates and queries only matching
 workspaces. The result separates `requested_workspace_root` from
 `authoritative_workspace_root` and records the selection plus every queried
 outcome. If any configured Clojure workspace lacks source-root metadata, cclsp
-uses the all-configured fallback. It never claims uniqueness from a partial
-workspace search.
+returns `semantic-workspace-metadata-incomplete` without starting another
+language server. A complete shortlist is limited to four roots; a larger set
+returns `semantic-workspace-shortlist-too-large`. It never claims uniqueness
+from a partial workspace search and never fans one miss out to every configured
+workspace.
 
 When a lossless source reader already knows the definition, include its exact
 `source_anchor` instead of repeating fuzzy workspace-symbol discovery. Use
@@ -123,7 +126,26 @@ summaries. Add `workspace_root` for one workspace or `request_id` for one
 active or queued semantic request. The compact result stays transcript-sized;
 structured content includes the config hash, LSP session, child PID,
 initialization state, outstanding JSON-RPC calls, semantic queue, recoveries,
-and last initialization error.
+last initialization error, canonical workspace CWD, active lease count,
+last-use time, idle age, eviction eligibility, and the shared pool limits.
+
+The shared server defaults to four concurrently leased workspace roots, eight
+warm `clojure-lsp` children, one initialization handshake at a time, and a
+ten-minute idle TTL. A fifth active root waits. A ninth resident evicts only an
+unleased, initialized worker with no outstanding request, using deterministic
+LRU order. The following positive-integer environment variables override the
+defaults:
+
+| Variable | Default |
+|---|---:|
+| `CCLSP_MAX_ACTIVE_WORKSPACES` | `4` |
+| `CCLSP_MAX_RESIDENT_WORKSPACES` | `8` |
+| `CCLSP_MAX_INITIALIZATIONS` | `1` |
+| `CCLSP_IDLE_TTL_MS` | `600000` |
+
+Reap events include the exact canonical CWD and child PID. cclsp removes the
+worker from routing before sending `SIGTERM`; initializing, leased, or
+outstanding workers are never capacity or TTL victims.
 
 `/healthz` binds readiness to the stateful runtime generation. It returns 503
 with `runtime_current=false` and `restart_required=true` when core LSP source
@@ -279,12 +301,19 @@ make status      # loopback health proof
 `make dev-http CCLSP_CONFIG_PATH=/absolute/project/cclsp.json` keeps one
 loopback Streamable HTTP entrance stable while TypeScript changes reload. The
 MCP client reconnects after a reload; the coding-agent process does not need to
-restart. Use the ordinary no-argument command for the original stdio MCP.
+restart. A stable Node supervisor owns one Bun HTTP child, waits for the prior
+generation to exit, and then starts the replacement. This prevents overlapping
+language-server state during reload. Use the ordinary no-argument command for
+the original stdio MCP.
 
 The service environment must include every project tool that its language
 servers invoke. For Clojure, that includes both `clojure-lsp` and `clojure`.
 When launchd or another supervisor starts cclsp, pass the invoking shell's PATH
-instead of relying on the supervisor's minimal default.
+instead of relying on the supervisor's minimal default. Also supply a UTF-8
+locale. The development supervisor and HTTP runtime default missing `LANG` and
+`LC_ALL` to `C.UTF-8`, and `/healthz` publishes the effective values. A
+language-server child that is alive but has not answered `initialize` is not
+ready.
 
 ## Credits
 

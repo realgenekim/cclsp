@@ -121,6 +121,12 @@ export const restartServerTool: ToolDefinition = {
         response += `\n\nFailed to restart:\n${result.failed.map((s) => `• ${s}`).join('\n')}`;
       }
 
+      if (result.workspaceInitializations.length > 0) {
+        response += `\n\nAttached to initializing workspaces:\n${result.workspaceInitializations
+          .map((workspace) => `• ${workspace.workspace_root} (${workspace.lsp_session})`)
+          .join('\n')}`;
+      }
+
       return structuredResult(response, {
         version: 1,
         operation: 'restart_server',
@@ -130,6 +136,7 @@ export const restartServerTool: ToolDefinition = {
         restarted: result.restarted,
         failed: result.failed,
         workspace_recoveries: result.workspaceRecoveries,
+        workspace_initializations: result.workspaceInitializations,
       });
     } catch (error) {
       return errorResult(

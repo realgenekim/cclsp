@@ -154,6 +154,16 @@ export class JsonRpcTransport {
 
     // Delegate notifications and server-initiated requests to the handler
     if (message.method) {
+      if (message.id !== undefined) {
+        logger.info(
+          `${JSON.stringify(
+            this.event('lsp_server_request_received', {
+              request_id: message.id,
+              method: message.method,
+            })
+          )}\n`
+        );
+      }
       this.onMessage(message);
     }
   }

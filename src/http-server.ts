@@ -24,6 +24,17 @@ const DEFAULT_STATEFUL_SOURCE_FILES = [
   'src/lsp/server-manager.ts',
 ].map((file) => resolve(process.cwd(), file));
 
+export function ensureProcessLocale(environment: NodeJS.ProcessEnv = process.env): {
+  lang: string;
+  lc_all: string;
+} {
+  const lang = environment.LANG || environment.LC_ALL || 'C.UTF-8';
+  const lcAll = environment.LC_ALL || environment.LANG || 'C.UTF-8';
+  environment.LANG = lang;
+  environment.LC_ALL = lcAll;
+  return { lang, lc_all: lcAll };
+}
+
 class HttpRequestError extends Error {
   constructor(
     readonly status: number,
@@ -137,6 +148,7 @@ function sendJson(response: import('node:http').ServerResponse, status: number, 
 }
 
 export async function startHttpServer(options: HttpServerOptions = {}): Promise<HttpServerRuntime> {
+  const locale = ensureProcessLocale();
   const host = options.host ?? DEFAULT_HOST;
   const requestedPort = options.port ?? DEFAULT_PORT;
   if (host !== '127.0.0.1' && host !== '::1' && host !== 'localhost') {
@@ -212,6 +224,7 @@ export async function startHttpServer(options: HttpServerOptions = {}): Promise<
           sourceModifiedAt === null ? null : new Date(sourceModifiedAt).toISOString(),
         runtime_current: runtimeCurrent,
         restart_required: !runtimeCurrent,
+        runtime_environment: { locale },
         config_path: watchedConfigPath ? resolve(watchedConfigPath) : null,
         config_generation: configStatus.configGeneration,
         workspace_roots: configStatus.workspaceRoots,

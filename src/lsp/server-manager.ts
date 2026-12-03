@@ -15,6 +15,67 @@ import type {
   LSPServerConfig,
   ServerState,
 } from './types.js';
+import { WorkspaceLeaseScheduler } from './workspace-lease-scheduler.js';
+import { projectWorkspaceLifecycle } from './workspace-lifecycle.js';
+import {
+  type WorkspacePoolWorkerFacts,
+  planWorkspaceReap,
+  workspaceEvictionEligibility,
+} from './workspace-pool-policy.js';
+
+export type ServerManagerOptions = {
+  maxActiveWorkspaces?: number;
+  maxResidentWorkspaces?: number;
+  maxConcurrentInitializations?: number;
+  maxQueuedLeases?: number;
+  idleTtlMs?: number;
+  sweepIntervalMs?: number;
+  now?: () => number;
+  autoSweep?: boolean;
+};
+
+type ReapReason = 'nonresident' | 'idle-ttl' | 'resident-capacity';
+
+export type WorkspaceReapReceipt = {
+  workspace_root: string;
+  child_pid: number | null;
+  reason: ReapReason;
+  signal: 'SIGTERM' | null;
+};
+
+function positiveInteger(value: string | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+/**
+ * Bound one caller's wait without cancelling the shared workspace initialization.
+ * The ServerManager owns the initialization lease; callers only decide how long
+ * they are willing to wait for it during this request.
+ */
+export async function awaitServerInitialization(
+  serverState: ServerState,
+  timeoutMs = serverState.defaultTimeout ?? 30000
+): Promise<void> {
+  if (serverState.initialized) return;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      serverState.initializationPromise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(new Error(`LSP workspace initialization still in progress (${timeoutMs}ms)`)),
+          timeoutMs
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 /**
  * Manages LSP server process lifecycles.
@@ -34,6 +95,39 @@ export class ServerManager {
     string,
     { at: string; reason: string; child_pid: number | null }
   >();
+  private readonly maxResidentWorkspaces: number;
+  private readonly idleTtlMs: number;
+  private readonly sweepIntervalMs: number;
+  private readonly now: () => number;
+  private readonly workspaceLeases: WorkspaceLeaseScheduler;
+  private readonly initializationLeases: WorkspaceLeaseScheduler;
+  private readonly lastUsedAt = new Map<string, number>();
+  private readonly sweepTimer?: ReturnType<typeof setInterval>;
+
+  constructor(options: ServerManagerOptions = {}) {
+    const maxActiveWorkspaces =
+      options.maxActiveWorkspaces ?? positiveInteger(process.env.CCLSP_MAX_ACTIVE_WORKSPACES, 4);
+    this.maxResidentWorkspaces =
+      options.maxResidentWorkspaces ??
+      positiveInteger(process.env.CCLSP_MAX_RESIDENT_WORKSPACES, 8);
+    const maxConcurrentInitializations =
+      options.maxConcurrentInitializations ??
+      positiveInteger(process.env.CCLSP_MAX_INITIALIZATIONS, 1);
+    this.idleTtlMs =
+      options.idleTtlMs ?? positiveInteger(process.env.CCLSP_IDLE_TTL_MS, 10 * 60 * 1000);
+    this.sweepIntervalMs = options.sweepIntervalMs ?? Math.min(60_000, this.idleTtlMs);
+    this.now = options.now ?? Date.now;
+    const maxQueuedLeases = options.maxQueuedLeases ?? 64;
+    this.workspaceLeases = new WorkspaceLeaseScheduler(maxActiveWorkspaces, maxQueuedLeases);
+    this.initializationLeases = new WorkspaceLeaseScheduler(
+      maxConcurrentInitializations,
+      maxQueuedLeases
+    );
+    if (options.autoSweep !== false) {
+      this.sweepTimer = setInterval(() => this.sweepIdleWorkers(), this.sweepIntervalMs);
+      this.sweepTimer.unref?.();
+    }
+  }
 
   /**
    * Get or start a server for the given config.
@@ -41,6 +135,7 @@ export class ServerManager {
    */
   async getServer(serverConfig: LSPServerConfig): Promise<ServerState> {
     const key = JSON.stringify(serverConfig);
+    const workspaceRoot = resolve(serverConfig.rootDir ?? process.cwd());
 
     // Check if server already exists
     if (this.servers.has(key)) {
@@ -49,6 +144,7 @@ export class ServerManager {
       if (!server) {
         throw new Error('Server exists in map but is undefined');
       }
+      this.touchWorkspace(workspaceRoot);
       return server;
     }
 
@@ -64,18 +160,137 @@ export class ServerManager {
 
     // Start new server with concurrency protection
     logger.debug('[DEBUG getServer] Starting new server instance\n');
-    const startPromise = this.startServer(serverConfig);
+    const startPromise = this.startServerWithInitializationLease(serverConfig);
     this.serversStarting.set(key, startPromise);
 
     try {
       const serverState = await startPromise;
       this.servers.set(key, serverState);
+      this.touchWorkspace(workspaceRoot);
       this.serversStarting.delete(key);
       logger.debug('[DEBUG getServer] Server started and cached\n');
       return serverState;
     } catch (error) {
       this.serversStarting.delete(key);
       throw error;
+    }
+  }
+
+  /**
+   * Hold one root-level semantic lease for the complete operation. A fifth
+   * distinct root waits; nested work in the same root shares the active slot.
+   */
+  async withServerLease<T>(
+    serverConfig: LSPServerConfig,
+    operation: (serverState: ServerState) => Promise<T>
+  ): Promise<T> {
+    const workspaceRoot = resolve(serverConfig.rootDir ?? process.cwd());
+    const release = await this.acquireWorkspaceLease(workspaceRoot);
+    try {
+      return await operation(await this.getServer(serverConfig));
+    } finally {
+      release();
+    }
+  }
+
+  async acquireWorkspaceLease(workspaceRoot: string): Promise<() => void> {
+    const canonicalRoot = resolve(workspaceRoot);
+    const releaseLease = await this.workspaceLeases.acquire(canonicalRoot);
+    this.touchWorkspace(canonicalRoot);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.touchWorkspace(canonicalRoot);
+      releaseLease();
+      this.sweepIdleWorkers();
+    };
+  }
+
+  getPoolStatus(): Record<string, unknown> {
+    return {
+      max_active_workspaces: this.workspaceLeases.status().maxActiveWorkspaces,
+      max_resident_workspaces: this.maxResidentWorkspaces,
+      max_concurrent_initializations: this.initializationLeases.status().maxActiveWorkspaces,
+      idle_ttl_ms: this.idleTtlMs,
+      resident_count: this.servers.size,
+      active_workspace_count: this.workspaceLeases.status().activeWorkspaceCount,
+      active_workspaces: this.workspaceLeases.status().activeWorkspaces,
+      lease_queue_depth: this.workspaceLeases.status().queueDepth,
+      queued_workspaces: this.workspaceLeases.status().queuedWorkspaces,
+      initializing_workspace_count: this.initializationLeases.status().activeWorkspaceCount,
+      initializing_workspaces: this.initializationLeases.status().activeWorkspaces,
+      initialization_queue_depth: this.initializationLeases.status().queueDepth,
+    };
+  }
+
+  getWorkspacePoolStatus(workspaceRoot: string): {
+    active_leases: number;
+    last_used_at: string | null;
+    idle_ms: number | null;
+    eviction_eligible: boolean;
+    eviction_protection: string | null;
+  } {
+    const canonicalRoot = resolve(workspaceRoot);
+    const state = [...this.servers.values()].find(
+      (candidate) => resolve(candidate.config.rootDir ?? process.cwd()) === canonicalRoot
+    );
+    const lastUsed = this.lastUsedAt.get(canonicalRoot);
+    if (!state) {
+      return {
+        active_leases: this.workspaceLeases.leaseCount(canonicalRoot),
+        last_used_at: lastUsed === undefined ? null : new Date(lastUsed).toISOString(),
+        idle_ms: lastUsed === undefined ? null : Math.max(0, this.now() - lastUsed),
+        eviction_eligible: false,
+        eviction_protection: 'not-resident',
+      };
+    }
+    const facts = this.workerFacts(state);
+    const eligibility = workspaceEvictionEligibility(facts, this.now(), this.idleTtlMs);
+    return {
+      active_leases: facts.activeLeases,
+      last_used_at: new Date(facts.lastUsedAt).toISOString(),
+      idle_ms: eligibility.idleMs,
+      eviction_eligible: eligibility.eligible,
+      eviction_protection: eligibility.reason ?? null,
+    };
+  }
+
+  sweepIdleWorkers(incomingResidents = 0): WorkspaceReapReceipt[] {
+    const plan = planWorkspaceReap({
+      workers: [...this.servers.values()].map((state) => this.workerFacts(state)),
+      now: this.now(),
+      idleTtlMs: this.idleTtlMs,
+      maxResidentWorkspaces: this.maxResidentWorkspaces,
+      incomingResidents,
+    });
+    const receipts = [
+      ...plan.nonresidentRemovals.map((workspaceRoot) => ({
+        workspaceRoot,
+        reason: 'nonresident' as const,
+      })),
+      ...plan.expired.map((workspaceRoot) => ({
+        workspaceRoot,
+        reason: 'idle-ttl' as const,
+      })),
+      ...plan.capacityEvictions.map((workspaceRoot) => ({
+        workspaceRoot,
+        reason: 'resident-capacity' as const,
+      })),
+    ].map(({ workspaceRoot, reason }) => this.reapWorkspace(workspaceRoot, reason));
+    return receipts.filter((receipt): receipt is WorkspaceReapReceipt => receipt !== undefined);
+  }
+
+  private ensureResidentCapacity(incomingResidents: number): void {
+    this.sweepIdleWorkers(incomingResidents);
+    const shortfall = Math.max(
+      0,
+      this.servers.size + incomingResidents - this.maxResidentWorkspaces
+    );
+    if (shortfall > 0) {
+      throw new Error(
+        `lsp-resident-capacity-exhausted: ${shortfall} resident slot(s) unavailable because every worker is protected`
+      );
     }
   }
 
@@ -101,6 +316,8 @@ export class ServerManager {
     for (const [key, serverState] of this.servers.entries()) {
       if (retained.has(key)) continue;
       this.servers.delete(key);
+      const workspaceRoot = resolve(serverState.config.rootDir ?? process.cwd());
+      this.lastUsedAt.delete(workspaceRoot);
       if (serverState.restartTimer) clearTimeout(serverState.restartTimer);
       serverState.process.kill();
       removed.push(serverState.config.rootDir ?? serverState.config.command.join(' '));
@@ -113,6 +330,7 @@ export class ServerManager {
    * Terminate all running servers and clean up resources.
    */
   dispose(): void {
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
     for (const serverState of this.servers.values()) {
       if (serverState.restartTimer) {
         clearTimeout(serverState.restartTimer);
@@ -120,6 +338,81 @@ export class ServerManager {
       serverState.process.kill();
     }
     this.servers.clear();
+    this.lastUsedAt.clear();
+  }
+
+  private touchWorkspace(workspaceRoot: string): void {
+    this.lastUsedAt.set(resolve(workspaceRoot), this.now());
+  }
+
+  private workerFacts(serverState: ServerState): WorkspacePoolWorkerFacts {
+    const workspaceRoot = resolve(serverState.config.rootDir ?? process.cwd());
+    return {
+      workspaceRoot,
+      lifecycle: projectWorkspaceLifecycle({
+        running: this.servers.has(JSON.stringify(serverState.config)),
+        initialized: serverState.initialized,
+        initializationError: serverState.initializationError,
+        childExited: serverState.process.exitCode != null || serverState.process.signalCode != null,
+      }),
+      activeLeases: this.workspaceLeases.leaseCount(workspaceRoot),
+      outstandingRequests: serverState.transport.getStatus().outstanding_count,
+      lastUsedAt: this.lastUsedAt.get(workspaceRoot) ?? serverState.startTime,
+    };
+  }
+
+  private reapWorkspace(
+    workspaceRoot: string,
+    reason: ReapReason
+  ): WorkspaceReapReceipt | undefined {
+    const canonicalRoot = resolve(workspaceRoot);
+    const entry = [...this.servers.entries()].find(
+      ([, state]) => resolve(state.config.rootDir ?? process.cwd()) === canonicalRoot
+    );
+    if (!entry) return undefined;
+    const [key, state] = entry;
+    const eligibility = workspaceEvictionEligibility(
+      this.workerFacts(state),
+      this.now(),
+      this.idleTtlMs
+    );
+    if (reason !== 'nonresident' && !eligibility.eligible) return undefined;
+
+    // INTENT: CCLSP-LIFECYCLE-001
+    // Remove routing authority before TERM so no new request can attach.
+    this.servers.delete(key);
+    this.lastUsedAt.delete(canonicalRoot);
+    if (state.restartTimer) clearTimeout(state.restartTimer);
+    const alreadyExited = state.process.exitCode != null || state.process.signalCode != null;
+    if (!alreadyExited) state.process.kill('SIGTERM');
+    const receipt: WorkspaceReapReceipt = {
+      workspace_root: canonicalRoot,
+      child_pid: state.process.pid ?? null,
+      reason,
+      signal: alreadyExited ? null : 'SIGTERM',
+    };
+    logger.warn(
+      `${JSON.stringify({ event: 'lsp_workspace_reaped', timestamp: new Date(this.now()).toISOString(), ...receipt })}\n`
+    );
+    return receipt;
+  }
+
+  /** INTENT: CCLSP-LIFECYCLE-003 */
+  private async startServerWithInitializationLease(
+    serverConfig: LSPServerConfig
+  ): Promise<ServerState> {
+    const workspaceRoot = resolve(serverConfig.rootDir ?? process.cwd());
+    const release = await this.initializationLeases.acquire(workspaceRoot);
+    try {
+      this.ensureResidentCapacity(1);
+      const state = await this.startServer(serverConfig);
+      this.touchWorkspace(workspaceRoot);
+      void state.initializationPromise.then(release, release);
+      return state;
+    } catch (error) {
+      release();
+      throw error;
+    }
   }
 
   private isPylspServer(serverConfig: LSPServerConfig): boolean {
@@ -131,6 +424,7 @@ export class ServerManager {
     if (!command) {
       throw new Error('No command specified in server config');
     }
+    this.initializationFailures.delete(resolve(serverConfig.rootDir ?? process.cwd()));
     const childProcess = spawn(command, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       cwd: serverConfig.rootDir || process.cwd(),
@@ -189,6 +483,7 @@ export class ServerManager {
       diagnosticsCache,
       adapter,
       defaultTimeout,
+      initializationTimeout,
     };
 
     // Store the resolve function to call when initialized notification is received
@@ -220,7 +515,10 @@ export class ServerManager {
         clearTimeout(serverState.restartTimer);
         serverState.restartTimer = undefined;
       }
-      this.servers.delete(key);
+      if (this.servers.get(key) === serverState) {
+        this.servers.delete(key);
+        this.lastUsedAt.delete(resolve(serverConfig.rootDir ?? process.cwd()));
+      }
     });
 
     childProcess.on('error', (error) => {
@@ -230,7 +528,10 @@ export class ServerManager {
 
       // Reject pending requests and clean up so next request starts fresh
       transport.rejectAllPending(`LSP server process error: ${error.message}`);
-      this.servers.delete(key);
+      if (this.servers.get(key) === serverState) {
+        this.servers.delete(key);
+        this.lastUsedAt.delete(resolve(serverConfig.rootDir ?? process.cwd()));
+      }
     });
 
     // Initialize the server
@@ -389,11 +690,15 @@ export class ServerManager {
             });
           })
           .catch((error) => {
-            // Adapter didn't handle it, fall through to standard handling
-            logger.debug(
-              `[DEBUG handleMessage] Adapter did not handle request: ${message.method} - ${error}\n`
-            );
+            this.rejectUnsupportedServerRequest(message, serverState, error);
           });
+        return;
+      }
+
+      // JSON-RPC requests always require a response. Silent omission wedges
+      // servers that wait for their client before completing initialization.
+      if (message.id !== undefined) {
+        this.rejectUnsupportedServerRequest(message, serverState);
         return;
       }
 
@@ -443,8 +748,13 @@ export class ServerManager {
     let result: unknown;
     switch (message.method) {
       case 'window/workDoneProgress/create':
+      case 'window/showMessageRequest':
       case 'client/registerCapability':
       case 'client/unregisterCapability':
+      case 'workspace/semanticTokens/refresh':
+      case 'workspace/codeLens/refresh':
+      case 'workspace/inlayHint/refresh':
+      case 'workspace/diagnostic/refresh':
         result = null;
         break;
       case 'workspace/workspaceFolders': {
@@ -475,6 +785,33 @@ export class ServerManager {
     });
     logger.debug(`[DEBUG handleMessage] Answered server request ${message.method}\n`);
     return true;
+  }
+
+  private rejectUnsupportedServerRequest(
+    message: LSPMessage,
+    serverState: ServerState,
+    cause?: unknown
+  ): void {
+    serverState.transport.sendMessage({
+      jsonrpc: '2.0',
+      id: message.id,
+      error: {
+        code: -32601,
+        message: `Unsupported server request: ${message.method ?? '<missing method>'}`,
+      },
+    });
+    logger.warn(
+      `${JSON.stringify({
+        event: 'lsp_server_request_unsupported',
+        timestamp: new Date().toISOString(),
+        lsp_session: serverState.sessionId,
+        workspace_root: resolve(serverState.config.rootDir ?? process.cwd()),
+        child_pid: serverState.process?.pid ?? null,
+        request_id: message.id,
+        method: message.method ?? null,
+        cause: cause instanceof Error ? cause.message : cause ? String(cause) : null,
+      })}\n`
+    );
   }
 
   private setupRestartTimer(serverState: ServerState): void {
@@ -514,7 +851,7 @@ export class ServerManager {
 
     try {
       // Start new server
-      const newServerState = await this.startServer(serverState.config);
+      const newServerState = await this.startServerWithInitializationLease(serverState.config);
       this.servers.set(key, newServerState);
 
       logger.info(

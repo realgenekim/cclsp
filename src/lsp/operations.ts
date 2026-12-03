@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { logger } from '../logger.js';
 import { pathToUri, uriToPath } from '../utils.js';
+import { awaitServerInitialization } from './server-manager.js';
 import type {
   CallHierarchyIncomingCall,
   CallHierarchyItem,
@@ -196,7 +197,7 @@ export async function findDefinition(
     `[DEBUG findDefinition] Requesting definition for ${filePath} at ${position.line}:${position.character}\n`
   );
 
-  await serverState.initializationPromise;
+  await awaitServerInitialization(serverState);
 
   const wasJustOpened = await serverState.documentManager.ensureOpen(filePath);
   if (wasJustOpened) {
@@ -256,7 +257,7 @@ export async function findReferences(
     `[DEBUG] findReferences for ${filePath} at ${position.line}:${position.character}, includeDeclaration: ${includeDeclaration}\n`
   );
 
-  await serverState.initializationPromise;
+  await awaitServerInitialization(serverState);
 
   const wasJustOpened = await serverState.documentManager.ensureOpen(filePath);
   if (wasJustOpened) {
@@ -312,7 +313,7 @@ export async function renameSymbol(
     `[DEBUG renameSymbol] Requesting rename for ${filePath} at ${position.line}:${position.character} to "${newName}"\n`
   );
 
-  await serverState.initializationPromise;
+  await awaitServerInitialization(serverState);
   await serverState.documentManager.ensureOpen(filePath);
 
   logger.debug('[DEBUG renameSymbol] Sending textDocument/rename request\n');
@@ -392,7 +393,7 @@ export async function getDocumentSymbols(
 ): Promise<DocumentSymbol[] | SymbolInformation[]> {
   logger.debug(`[DEBUG] Requesting documentSymbol for: ${filePath}\n`);
 
-  await serverState.initializationPromise;
+  await awaitServerInitialization(serverState);
   await serverState.documentManager.ensureOpen(filePath);
 
   const method = 'textDocument/documentSymbol';
@@ -567,7 +568,7 @@ export async function getDiagnostics(
 ): Promise<Diagnostic[]> {
   logger.debug(`[DEBUG getDiagnostics] Requesting diagnostics for ${filePath}\n`);
 
-  await serverState.initializationPromise;
+  await awaitServerInitialization(serverState);
   await serverState.documentManager.ensureOpen(filePath);
 
   const fileUri = pathToUri(filePath);
@@ -669,7 +670,7 @@ export async function codeAction(
     `[DEBUG codeAction] Requesting code actions for ${filePath} at ${range.start.line}:${range.start.character}-${range.end.line}:${range.end.character}\n`
   );
 
-  await serverState.initializationPromise;
+  await awaitServerInitialization(serverState);
   await serverState.documentManager.ensureOpen(filePath);
 
   const method = 'textDocument/codeAction';
@@ -706,7 +707,7 @@ export async function executeCommand(
     `[DEBUG executeCommand] Executing "${command}" for ${filePath} with args: ${JSON.stringify(args)}\n`
   );
 
-  await serverState.initializationPromise;
+  await awaitServerInitialization(serverState);
   await serverState.documentManager.ensureOpen(filePath);
 
   const method = 'workspace/executeCommand';
@@ -737,7 +738,7 @@ export async function hover(
     `[DEBUG hover] Requesting hover for ${filePath} at ${position.line}:${position.character}\n`
   );
 
-  await serverState.initializationPromise;
+  await awaitServerInitialization(serverState);
   await serverState.documentManager.ensureOpen(filePath);
 
   const method = 'textDocument/hover';
@@ -767,7 +768,7 @@ export async function workspaceSymbol(
 ): Promise<SymbolInformation[]> {
   logger.debug(`[DEBUG workspaceSymbol] Searching for "${query}"\n`);
 
-  await serverState.initializationPromise;
+  await awaitServerInitialization(serverState);
 
   const method = 'workspace/symbol';
   const timeout = serverState.adapter?.getTimeout?.(method) ?? serverState.defaultTimeout;
@@ -789,7 +790,7 @@ export async function findImplementation(
     `[DEBUG findImplementation] Requesting implementation for ${filePath} at ${position.line}:${position.character}\n`
   );
 
-  await serverState.initializationPromise;
+  await awaitServerInitialization(serverState);
   await serverState.documentManager.ensureOpen(filePath);
 
   const method = 'textDocument/implementation';
@@ -826,7 +827,7 @@ export async function prepareCallHierarchy(
     `[DEBUG prepareCallHierarchy] Requesting call hierarchy for ${filePath} at ${position.line}:${position.character}\n`
   );
 
-  await serverState.initializationPromise;
+  await awaitServerInitialization(serverState);
   await serverState.documentManager.ensureOpen(filePath);
 
   const method = 'textDocument/prepareCallHierarchy';
@@ -853,7 +854,7 @@ export async function incomingCalls(
 ): Promise<CallHierarchyIncomingCall[]> {
   logger.debug(`[DEBUG incomingCalls] Requesting incoming calls for ${item.name}\n`);
 
-  await serverState.initializationPromise;
+  await awaitServerInitialization(serverState);
 
   const method = 'callHierarchy/incomingCalls';
   const timeout = serverState.adapter?.getTimeout?.(method) ?? serverState.defaultTimeout;
@@ -872,7 +873,7 @@ export async function outgoingCalls(
 ): Promise<CallHierarchyOutgoingCall[]> {
   logger.debug(`[DEBUG outgoingCalls] Requesting outgoing calls for ${item.name}\n`);
 
-  await serverState.initializationPromise;
+  await awaitServerInitialization(serverState);
 
   const method = 'callHierarchy/outgoingCalls';
   const timeout = serverState.adapter?.getTimeout?.(method) ?? serverState.defaultTimeout;

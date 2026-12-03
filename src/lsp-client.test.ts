@@ -341,6 +341,55 @@ describe('LSPClient', () => {
     });
   });
 
+  describe('reloadConfig', () => {
+    it('publishes a hot-added workspace but starts its lease from the first real request', async () => {
+      const client = new LSPClient(TEST_CONFIG_PATH);
+      const serverManager = (client as any).serverManager;
+      const addedRoot = resolve(TEST_DIR, 'hot-added-workspace');
+      const sourceFile = join(addedRoot, 'src', 'sample', 'core.clj');
+      mkdirSync(join(addedRoot, 'src', 'sample'), { recursive: true });
+      const canonicalAddedRoot = realpathSync(addedRoot);
+      writeFileSync(sourceFile, '(ns sample.core)\n(defn target [] :ok)\n');
+      const addedServer = {
+        extensions: ['clj'],
+        command: ['clojure-lsp'],
+        rootDir: addedRoot,
+        requestTimeout: 10000,
+        initializationTimeout: 120000,
+      };
+      const getServerSpy = spyOn(serverManager, 'getServer').mockResolvedValue({
+        sessionId: 'lsp-hot-added',
+      });
+      writeFileSync(
+        TEST_CONFIG_PATH,
+        JSON.stringify({
+          servers: [
+            {
+              extensions: ['ts', 'js', 'tsx', 'jsx'],
+              command: ['npx', '--', 'typescript-language-server', '--stdio'],
+              rootDir: '.',
+            },
+            addedServer,
+          ],
+        })
+      );
+
+      const result = await client.reloadConfig(false);
+
+      expect(result.changed).toBe(true);
+      expect(result.workspaceRoots).toContain(canonicalAddedRoot);
+      expect(getServerSpy).not.toHaveBeenCalled();
+
+      await (client as any).getServer(sourceFile);
+
+      expect(getServerSpy).toHaveBeenCalledTimes(1);
+      expect(getServerSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ rootDir: canonicalAddedRoot, initializationTimeout: 120000 })
+      );
+      getServerSpy.mockRestore();
+    });
+  });
+
   describe('initialization promise behavior', () => {
     it.skip('should wait for initialization on first call and pass through on subsequent calls', async () => {
       const client = new LSPClient(TEST_CONFIG_PATH);
@@ -856,6 +905,47 @@ describe('LSPClient', () => {
         }),
       ]);
       expect(getServerSpy).toHaveBeenCalledTimes(1);
+      getServerSpy.mockRestore();
+    });
+
+    it('attaches to an initializing workspace instead of replacing its child', async () => {
+      const client = new LSPClient(TEST_CONFIG_PATH);
+      const serverManager = (client as any).serverManager;
+      const root = resolve('/tmp/cclsp-workspace-warming');
+      const config = {
+        extensions: ['clj'],
+        command: ['clojure-lsp'],
+        rootDir: root,
+      };
+      const warmingState = {
+        sessionId: 'lsp-warming',
+        process: { pid: 404, kill: jest.fn() },
+        initialized: false,
+        initializationError: undefined,
+        initializationPromise: new Promise<void>(() => undefined),
+        documentManager: createMockDocumentManager(),
+        startTime: Date.now() - 500,
+        config,
+        restartTimer: undefined,
+      };
+      serverManager.getRunningServers().set(JSON.stringify(config), warmingState);
+      const getServerSpy = spyOn(serverManager, 'getServer');
+
+      const result = await client.restartServers(undefined, root, 'recover while warming');
+
+      expect(result.success).toBe(true);
+      expect(result.restarted).toEqual([]);
+      expect(result.workspaceRecoveries).toEqual([]);
+      expect(result.workspaceInitializations).toEqual([
+        expect.objectContaining({
+          workspace_root: root,
+          lsp_session: 'lsp-warming',
+          child_pid: 404,
+          state: 'warming',
+        }),
+      ]);
+      expect(warmingState.process.kill).not.toHaveBeenCalled();
+      expect(getServerSpy).not.toHaveBeenCalled();
       getServerSpy.mockRestore();
     });
 

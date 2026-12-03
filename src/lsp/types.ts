@@ -100,6 +100,7 @@ export interface ServerState {
   };
   adapter?: ServerAdapter;
   defaultTimeout: number;
+  initializationTimeout: number;
 }
 
 /**

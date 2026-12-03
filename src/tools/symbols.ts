@@ -90,12 +90,51 @@ type WorkspaceSymbolOutcome = {
 };
 
 type WorkspaceSelection = {
-  strategy: 'source-root-shortlist' | 'all-configured-fallback';
+  strategy: 'source-root-shortlist' | 'metadata-incomplete-refusal' | 'shortlist-limit-refusal';
   metadata_complete: boolean;
   configured_root_count: number;
   candidate_roots: string[];
   candidate_files: string[];
 };
+
+const MAX_WORKSPACE_SHORTLIST = 4;
+
+/** INTENT: CCLSP-RESOLUTION-001 */
+function unboundedWorkspaceSelectionRefusal({
+  qualifiedVar,
+  requestedRoot,
+  selection,
+  errorType,
+}: {
+  qualifiedVar: string;
+  requestedRoot: string;
+  selection: WorkspaceSelection;
+  errorType: 'semantic-workspace-metadata-incomplete' | 'semantic-workspace-shortlist-too-large';
+}): ToolResult {
+  return {
+    ...structuredResult(
+      `resolve_var_surface refused: ${errorType}. No workspace language server was started.`,
+      {
+        version: 3,
+        operation: 'resolve_var_surface',
+        status: 'refused',
+        authority: 'workspace-metadata',
+        error_type: errorType,
+        source_unchanged: true,
+        requested_var: qualifiedVar,
+        requested_workspace_root: requestedRoot,
+        workspace_selection: selection,
+        workspace_outcomes: [],
+        candidates: [],
+        next_action: 'refresh_workspace_metadata',
+        next_call: null,
+        remedy:
+          'Run clj-surgeon up for the requested CWD to publish complete source-root metadata, then retry the same request once.',
+      }
+    ),
+    isError: true,
+  };
+}
 
 function containsPath(root: string, filePath: string): boolean {
   const relativePath = relative(root, filePath);
@@ -212,6 +251,7 @@ function semanticProviderRefusal({
   recovery?: Record<string, unknown>;
 }): ToolResult {
   const runtime = workspaceRuntime(client, workspaceRoot);
+  const providerState = runtime?.initialization_state ?? 'warming';
   const retryArguments = {
     var: qualifiedVar,
     ...(workspaceRoot ? { workspace_root: workspaceRoot } : {}),
@@ -244,6 +284,59 @@ function semanticProviderRefusal({
         remedy: sourceAnchor
           ? 'Retry next_call once. If it refuses again, use explicit clj-kondo resolved analysis.'
           : 'Call inspect_clojure for the exact file and owner, then retry resolve_var_surface with the returned source_anchor.',
+      }
+    ),
+    isError: true,
+  };
+}
+
+function semanticProviderWarming({
+  client,
+  qualifiedVar,
+  workspaceRoot,
+  reason,
+  startedAt,
+  sourceAnchor,
+}: {
+  client: LSPClient;
+  qualifiedVar: string;
+  workspaceRoot: string;
+  reason: string;
+  startedAt: number;
+  sourceAnchor: SourceAnchor;
+}): ToolResult {
+  const runtime = workspaceRuntime(client, workspaceRoot);
+  const providerState = runtime?.initialization_state ?? 'warming';
+  const retryArguments = {
+    var: qualifiedVar,
+    workspace_root: workspaceRoot,
+    include_declaration: true,
+    source_anchor: sourceAnchor,
+  };
+  return {
+    ...structuredResult(
+      'resolve_var_surface is waiting for the workspace language server to finish initializing. The shared initialization remains active; do not restart it.',
+      {
+        version: 3,
+        operation: 'resolve_var_surface',
+        status: 'warming',
+        provider_state: providerState,
+        authority: 'language-server',
+        error_type: 'semantic-provider-warming',
+        source_unchanged: true,
+        requested_var: qualifiedVar,
+        workspace_root: workspaceRoot,
+        reason,
+        elapsed_ms: Date.now() - startedAt,
+        lsp_session: runtime?.lsp_session ?? null,
+        child_pid: runtime?.child_pid ?? null,
+        initialization_started_at: runtime?.started_at ?? null,
+        initialization_elapsed_ms: runtime?.initialization_elapsed_ms ?? null,
+        initialization_timeout_ms: runtime?.initialization_timeout_ms ?? null,
+        retained_definition_evidence: sourceAnchor,
+        next_action: 'wait_for_workspace',
+        next_call: { tool: 'resolve_var_surface', arguments: retryArguments },
+        remedy: 'Wait for this workspace initialization to finish, then retry next_call once.',
       }
     ),
     isError: true,
@@ -888,6 +981,16 @@ const resolveVarSurfaceToolBase: ToolDefinition = {
           );
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
+          if (reason.includes('LSP workspace initialization still in progress')) {
+            return semanticProviderWarming({
+              client,
+              qualifiedVar,
+              workspaceRoot: workspaceRoot as string,
+              reason,
+              startedAt,
+              sourceAnchor,
+            });
+          }
           const recoverable =
             reason.includes('LSP request timeout: textDocument/documentSymbol') ||
             (Boolean(sourceAnchor.selection_range) &&
@@ -987,13 +1090,37 @@ const resolveVarSurfaceToolBase: ToolDefinition = {
         'clj',
         namespaceSuffix
       );
-      const shortlistComplete =
-        namespaceCandidates.metadata_complete && namespaceCandidates.roots.length > 0;
-      const queryRoots = shortlistComplete ? namespaceCandidates.roots : configuredRoots;
+      if (!namespaceCandidates.metadata_complete) {
+        return unboundedWorkspaceSelectionRefusal({
+          qualifiedVar,
+          requestedRoot: workspaceRoot,
+          errorType: 'semantic-workspace-metadata-incomplete',
+          selection: {
+            strategy: 'metadata-incomplete-refusal',
+            metadata_complete: false,
+            configured_root_count: namespaceCandidates.configured_root_count,
+            candidate_roots: namespaceCandidates.roots,
+            candidate_files: namespaceCandidates.files,
+          },
+        });
+      }
+      if (namespaceCandidates.roots.length > MAX_WORKSPACE_SHORTLIST) {
+        return unboundedWorkspaceSelectionRefusal({
+          qualifiedVar,
+          requestedRoot: workspaceRoot,
+          errorType: 'semantic-workspace-shortlist-too-large',
+          selection: {
+            strategy: 'shortlist-limit-refusal',
+            metadata_complete: true,
+            configured_root_count: namespaceCandidates.configured_root_count,
+            candidate_roots: namespaceCandidates.roots,
+            candidate_files: namespaceCandidates.files,
+          },
+        });
+      }
+      const queryRoots = namespaceCandidates.roots;
       const selection = {
-        strategy: shortlistComplete
-          ? ('source-root-shortlist' as const)
-          : ('all-configured-fallback' as const),
+        strategy: 'source-root-shortlist' as const,
         metadata_complete: namespaceCandidates.metadata_complete,
         configured_root_count: namespaceCandidates.configured_root_count,
         candidate_roots: namespaceCandidates.roots,

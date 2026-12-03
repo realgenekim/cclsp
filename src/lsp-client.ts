@@ -23,7 +23,7 @@ import {
   workspaceSymbol as opsWorkspaceSymbol,
   symbolKindToString,
 } from './lsp/operations.js';
-import { ServerManager } from './lsp/server-manager.js';
+import { ServerManager, awaitServerInitialization } from './lsp/server-manager.js';
 import type {
   CallHierarchyIncomingCall,
   CallHierarchyItem,
@@ -39,6 +39,7 @@ import type {
   SymbolMatch,
 } from './lsp/types.js';
 import type { SymbolKind } from './lsp/types.js';
+import { type WorkspaceLifecycle, projectWorkspaceLifecycle } from './lsp/workspace-lifecycle.js';
 import { type SemanticQueueStatus, semanticScheduler } from './semantic-scheduler.js';
 import { uriToPath } from './utils.js';
 import { VERSION } from './version.js';
@@ -149,6 +150,9 @@ export class LSPClient {
       lsp_session: string | null;
       child_pid: number | null;
       initialized: boolean;
+      initialization_state: WorkspaceLifecycle;
+      initialization_elapsed_ms: number | null;
+      initialization_timeout_ms: number | null;
       started_at: string | null;
       outstanding_count: number;
       outstanding_requests: Array<{ id: number; method: string; elapsed_ms: number }>;
@@ -156,8 +160,15 @@ export class LSPClient {
       recovery_count: number;
       last_recovery: Omit<WorkspaceRecovery, 'count'> | null;
       initialization_error: { at: string; reason: string; child_pid: number | null } | null;
+      active_leases: number;
+      last_used_at: string | null;
+      idle_ms: number | null;
+      eviction_eligible: boolean;
+      eviction_protection: string | null;
     }>;
+    pool: Record<string, unknown>;
   } {
+    // INTENT: CCLSP-OBSERVABILITY-001
     const running = [...this.serverManager.getRunningServers().values()];
     const initializationFailures = this.serverManager.getInitializationFailures();
     const roots = [
@@ -168,17 +179,31 @@ export class LSPClient {
     return {
       configGeneration: this.configGeneration,
       workspaceRoots: roots,
+      pool: this.serverManager.getPoolStatus(),
       workspaces: roots.map((workspaceRoot) => {
         const state = running.find(
           (candidate) => resolve(candidate.config.rootDir ?? process.cwd()) === workspaceRoot
         );
         const recovery = this.workspaceRecoveries.get(workspaceRoot);
         const transport = state?.transport.getStatus();
+        const initializationFailure = initializationFailures.get(workspaceRoot);
+        const initializationState = projectWorkspaceLifecycle({
+          running: Boolean(state),
+          initialized: state?.initialized ?? false,
+          initializationError: state?.initializationError ?? initializationFailure?.reason,
+          childExited: Boolean(
+            state && (state.process.exitCode != null || state.process.signalCode != null)
+          ),
+        });
+        const poolState = this.serverManager.getWorkspacePoolStatus(workspaceRoot);
         return {
           workspace_root: workspaceRoot,
           lsp_session: state?.sessionId ?? null,
           child_pid: state?.process.pid ?? null,
-          initialized: state?.initialized ?? false,
+          initialized: initializationState === 'ready',
+          initialization_state: initializationState,
+          initialization_elapsed_ms: state ? Date.now() - state.startTime : null,
+          initialization_timeout_ms: state?.initializationTimeout ?? null,
           started_at: state ? new Date(state.startTime).toISOString() : null,
           outstanding_count: transport?.outstanding_count ?? 0,
           outstanding_requests: transport?.outstanding_requests ?? [],
@@ -196,7 +221,8 @@ export class LSPClient {
                 termination_elapsed_ms: recovery.termination_elapsed_ms,
               }
             : null,
-          initialization_error: initializationFailures.get(workspaceRoot) ?? null,
+          initialization_error: initializationFailure ?? null,
+          ...poolState,
         };
       }),
     };
@@ -239,6 +265,7 @@ export class LSPClient {
       config_generation: configStatus.configGeneration,
       config_sha256: createHash('sha256').update(JSON.stringify(this.config)).digest('hex'),
       workspace_count: workspaces.length,
+      pool: configStatus.pool,
       workspaces,
       ...(requestId === undefined ? {} : { request_id: requestId, request }),
     };
@@ -319,7 +346,9 @@ export class LSPClient {
       this.configGeneration += 1;
     }
     const removed = changed ? this.serverManager.retainConfigurations(next.servers) : [];
-    if (changed && preload) await this.preloadServers(false);
+    if (changed && preload) {
+      await this.preloadServers(false);
+    }
     return { changed, removed, ...this.getConfigStatus() };
   }
 
@@ -408,10 +437,24 @@ export class LSPClient {
     failed: string[];
     message: string;
     workspaceRecoveries: Array<{ workspace_root: string } & WorkspaceRecovery>;
+    workspaceInitializations: Array<{
+      workspace_root: string;
+      lsp_session: string;
+      child_pid: number | null;
+      started_at: string;
+      state: 'warming';
+    }>;
   }> {
     const restarted: string[] = [];
     const failed: string[] = [];
     const workspaceRecoveries: Array<{ workspace_root: string } & WorkspaceRecovery> = [];
+    const workspaceInitializations: Array<{
+      workspace_root: string;
+      lsp_session: string;
+      child_pid: number | null;
+      started_at: string;
+      state: 'warming';
+    }> = [];
 
     const canonicalRoot = workspaceRoot ? resolve(workspaceRoot) : undefined;
     logger.debug(
@@ -431,6 +474,36 @@ export class LSPClient {
       }
     }
 
+    const warmingServers = serversToRestart.filter(
+      ({ state }) =>
+        state.initialized === false &&
+        projectWorkspaceLifecycle({
+          running: true,
+          initialized: false,
+          initializationError: state.initializationError,
+          childExited: state.process.exitCode != null || state.process.signalCode != null,
+        }) === 'warming'
+    );
+    if (canonicalRoot && warmingServers.length > 0) {
+      for (const { state } of warmingServers) {
+        workspaceInitializations.push({
+          workspace_root: resolve(state.config.rootDir ?? process.cwd()),
+          lsp_session: state.sessionId,
+          child_pid: state.process.pid ?? null,
+          started_at: new Date(state.startTime).toISOString(),
+          state: 'warming',
+        });
+      }
+      return {
+        success: true,
+        restarted,
+        failed,
+        message: `Attached to ${workspaceInitializations.length} initializing LSP workspace(s)`,
+        workspaceRecoveries,
+        workspaceInitializations,
+      };
+    }
+
     const configuredToStart = this.config.servers.filter((server) => {
       const extensionMatches =
         !extensions || extensions.some((extension) => server.extensions.includes(extension));
@@ -444,7 +517,7 @@ export class LSPClient {
         const serverDesc = `${config.command.join(' ')} (${config.extensions.join(', ')})`;
         try {
           const nextState = await this.serverManager.getServer(config);
-          await nextState.initializationPromise;
+          await awaitServerInitialization(nextState);
           const workspace = resolve(config.rootDir ?? process.cwd());
           const previousRecovery = this.workspaceRecoveries.get(workspace);
           const recovery: WorkspaceRecovery = {
@@ -474,6 +547,7 @@ export class LSPClient {
           ? `Successfully started ${restarted.length} configured LSP server(s)`
           : `Failed to start ${failed.length} configured LSP server(s)`,
         workspaceRecoveries,
+        workspaceInitializations,
       };
     }
 
@@ -485,7 +559,14 @@ export class LSPClient {
       const message = filters.length
         ? `No LSP servers found for ${filters.join('; ')}`
         : 'No LSP servers are currently running';
-      return { success: false, restarted: [], failed: [], message, workspaceRecoveries };
+      return {
+        success: false,
+        restarted: [],
+        failed: [],
+        message,
+        workspaceRecoveries,
+        workspaceInitializations,
+      };
     }
 
     // Restart each server by disposing and re-getting via serverManager
@@ -505,7 +586,7 @@ export class LSPClient {
         // Remove from running servers and start new one
         this.serverManager.getRunningServers().delete(JSON.stringify(state.config));
         const nextState = await this.serverManager.getServer(state.config);
-        await nextState.initializationPromise;
+        await awaitServerInitialization(nextState);
 
         const workspace = resolve(state.config.rootDir ?? process.cwd());
         const previousRecovery = this.workspaceRecoveries.get(workspace);
@@ -545,7 +626,14 @@ export class LSPClient {
       message = `Failed to restart all ${failed.length} server(s)`;
     }
 
-    return { success, restarted, failed, message, workspaceRecoveries };
+    return {
+      success,
+      restarted,
+      failed,
+      message,
+      workspaceRecoveries,
+      workspaceInitializations,
+    };
   }
 
   /**
@@ -554,20 +642,18 @@ export class LSPClient {
    */
   async syncFileContent(filePath: string): Promise<void> {
     try {
-      const serverState = await this.getServer(filePath);
+      await this.withServer(filePath, async (serverState) => {
+        // If file is not already open in the LSP server, open it first
+        if (!serverState.documentManager.isOpen(filePath)) {
+          logger.debug(`[syncFileContent] File not open, opening it first: ${filePath}\n`);
+          await serverState.documentManager.ensureOpen(filePath);
+        }
 
-      // If file is not already open in the LSP server, open it first
-      if (!serverState.documentManager.isOpen(filePath)) {
-        logger.debug(`[syncFileContent] File not open, opening it first: ${filePath}\n`);
-        await serverState.documentManager.ensureOpen(filePath);
-      }
-
-      logger.debug(`[syncFileContent] Syncing file: ${filePath}\n`);
-
-      const fileContent = readFileSync(filePath, 'utf-8');
-      serverState.documentManager.sendChange(filePath, fileContent);
-
-      logger.debug(`[syncFileContent] File synced: ${filePath}\n`);
+        logger.debug(`[syncFileContent] Syncing file: ${filePath}\n`);
+        const fileContent = readFileSync(filePath, 'utf-8');
+        serverState.documentManager.sendChange(filePath, fileContent);
+        logger.debug(`[syncFileContent] File synced: ${filePath}\n`);
+      });
     } catch (error) {
       logger.error(`[syncFileContent] Failed to sync file ${filePath}: ${error}\n`);
       // Don't throw - syncing is best effort
@@ -587,23 +673,41 @@ export class LSPClient {
     return this.serverManager.getServer(serverConfig);
   }
 
+  private async withServer<T>(
+    filePath: string,
+    operation: (serverState: ServerState) => Promise<T>
+  ): Promise<T> {
+    const serverConfig = this.getServerForFile(filePath);
+    if (!serverConfig) throw new Error(`No LSP server configured for file: ${filePath}`);
+    const workspaceRoot = resolve(serverConfig.rootDir ?? process.cwd());
+    const release = await this.serverManager.acquireWorkspaceLease(workspaceRoot);
+    try {
+      return await operation(await this.getServer(filePath));
+    } finally {
+      release();
+    }
+  }
+
   async codeAction(
     filePath: string,
     range: { start: Position; end: Position },
     diagnostics: Diagnostic[] = []
   ): Promise<unknown[]> {
-    const serverState = await this.getServer(filePath);
-    return opsCodeAction(serverState, filePath, range, diagnostics);
+    return this.withServer(filePath, (serverState) =>
+      opsCodeAction(serverState, filePath, range, diagnostics)
+    );
   }
 
   async executeCommand(filePath: string, command: string, args: unknown[] = []): Promise<unknown> {
-    const serverState = await this.getServer(filePath);
-    return opsExecuteCommand(serverState, filePath, command, args);
+    return this.withServer(filePath, (serverState) =>
+      opsExecuteCommand(serverState, filePath, command, args)
+    );
   }
 
   async findDefinition(filePath: string, position: Position): Promise<Location[]> {
-    const serverState = await this.getServer(filePath);
-    return opsFindDefinition(serverState, filePath, position);
+    return this.withServer(filePath, (serverState) =>
+      opsFindDefinition(serverState, filePath, position)
+    );
   }
 
   async findReferences(
@@ -611,13 +715,13 @@ export class LSPClient {
     position: Position,
     includeDeclaration = true
   ): Promise<Location[]> {
-    const serverState = await this.getServer(filePath);
-    return opsFindReferences(serverState, filePath, position, includeDeclaration);
+    return this.withServer(filePath, (serverState) =>
+      opsFindReferences(serverState, filePath, position, includeDeclaration)
+    );
   }
 
   async documentSymbols(filePath: string): Promise<DocumentSymbol[] | SymbolInformation[]> {
-    const serverState = await this.getServer(filePath);
-    return opsGetDocumentSymbols(serverState, filePath);
+    return this.withServer(filePath, (serverState) => opsGetDocumentSymbols(serverState, filePath));
   }
 
   async renameSymbol(
@@ -627,8 +731,9 @@ export class LSPClient {
   ): Promise<{
     changes?: Record<string, Array<{ range: { start: Position; end: Position }; newText: string }>>;
   }> {
-    const serverState = await this.getServer(filePath);
-    return opsRenameSymbol(serverState, filePath, position, newName);
+    return this.withServer(filePath, (serverState) =>
+      opsRenameSymbol(serverState, filePath, position, newName)
+    );
   }
 
   symbolKindToString(kind: SymbolKind): string {
@@ -644,13 +749,13 @@ export class LSPClient {
     symbolName: string,
     symbolKind?: string
   ): Promise<{ matches: SymbolMatch[]; warning?: string }> {
-    const serverState = await this.getServer(filePath);
-    return opsFindSymbolsByName(serverState, filePath, symbolName, symbolKind);
+    return this.withServer(filePath, (serverState) =>
+      opsFindSymbolsByName(serverState, filePath, symbolName, symbolKind)
+    );
   }
 
   async getDiagnostics(filePath: string): Promise<Diagnostic[]> {
-    const serverState = await this.getServer(filePath);
-    return opsGetDiagnostics(serverState, filePath);
+    return this.withServer(filePath, (serverState) => opsGetDiagnostics(serverState, filePath));
   }
 
   async hover(
@@ -660,8 +765,7 @@ export class LSPClient {
     contents: string | { kind: string; value: string };
     range?: { start: Position; end: Position };
   } | null> {
-    const serverState = await this.getServer(filePath);
-    return opsHover(serverState, filePath, position);
+    return this.withServer(filePath, (serverState) => opsHover(serverState, filePath, position));
   }
 
   async workspaceSymbol(query: string): Promise<SymbolInformation[]> {
@@ -678,92 +782,95 @@ export class LSPClient {
   }
 
   async workspaceSymbolForFile(filePath: string, query: string): Promise<SymbolInformation[]> {
-    const serverState = await this.getServer(filePath);
-    return opsWorkspaceSymbol(serverState, query);
+    return this.withServer(filePath, (serverState) => opsWorkspaceSymbol(serverState, query));
   }
 
   async synchronizeSemanticFiles(
     anchorFile: string,
     filePaths: string[]
   ): Promise<SemanticSyncProof> {
-    const anchorServer = await this.getServer(anchorFile);
-    // LSP lifecycle ordering is strict: initialize -> initialized -> didOpen.
-    // Source synchronization is part of semantic proof, but it must not race
-    // the server's potentially expensive project initialization.
-    await anchorServer.initializationPromise;
-    const rootDir = resolve(anchorServer.config.rootDir ?? process.cwd());
-    const files: Record<string, SemanticFileProof> = {};
+    return this.withServer(anchorFile, async (anchorServer) => {
+      // LSP lifecycle ordering is strict: initialize -> initialized -> didOpen.
+      // Source synchronization is part of semantic proof, but it must not race
+      // the server's potentially expensive project initialization.
+      await awaitServerInitialization(anchorServer);
+      const rootDir = resolve(anchorServer.config.rootDir ?? process.cwd());
+      const files: Record<string, SemanticFileProof> = {};
 
-    for (const filePath of [...new Set(filePaths)].sort()) {
-      const server = await this.getServer(filePath);
-      await server.initializationPromise;
-      if (server.sessionId !== anchorServer.sessionId) {
+      for (const filePath of [...new Set(filePaths)].sort()) {
+        await this.withServer(filePath, async (server) => {
+          await awaitServerInitialization(server);
+          if (server.sessionId !== anchorServer.sessionId) {
+            throw new Error(
+              `semantic-session-mismatch: ${filePath} uses ${server.sessionId}, expected ${anchorServer.sessionId}`
+            );
+          }
+          const proof = await server.documentManager.synchronize(filePath);
+          files[filePath] = {
+            file: relative(rootDir, filePath).replaceAll('\\', '/'),
+            filePath,
+            sourceSha256: proof.sourceSha256,
+            version: proof.version,
+          };
+        });
+      }
+
+      const currentAnchor = await this.getServer(anchorFile);
+      if (currentAnchor.sessionId !== anchorServer.sessionId) {
         throw new Error(
-          `semantic-session-mismatch: ${filePath} uses ${server.sessionId}, expected ${anchorServer.sessionId}`
+          `semantic-session-drift: ${anchorServer.sessionId} became ${currentAnchor.sessionId}`
         );
       }
-      const proof = await server.documentManager.synchronize(filePath);
-      files[filePath] = {
-        file: relative(rootDir, filePath).replaceAll('\\', '/'),
-        filePath,
-        sourceSha256: proof.sourceSha256,
-        version: proof.version,
-      };
-    }
-
-    const currentAnchor = await this.getServer(anchorFile);
-    if (currentAnchor.sessionId !== anchorServer.sessionId) {
-      throw new Error(
-        `semantic-session-drift: ${anchorServer.sessionId} became ${currentAnchor.sessionId}`
-      );
-    }
-    return { lspSession: anchorServer.sessionId, files };
+      return { lspSession: anchorServer.sessionId, files };
+    });
   }
 
   async verifySemanticFiles(anchorFile: string, proof: SemanticSyncProof): Promise<void> {
-    const anchorServer = await this.getServer(anchorFile);
-    if (anchorServer.sessionId !== proof.lspSession) {
-      throw new Error(
-        `semantic-session-drift: ${proof.lspSession} became ${anchorServer.sessionId}`
-      );
-    }
+    await this.withServer(anchorFile, async (anchorServer) => {
+      if (anchorServer.sessionId !== proof.lspSession) {
+        throw new Error(
+          `semantic-session-drift: ${proof.lspSession} became ${anchorServer.sessionId}`
+        );
+      }
 
-    for (const fileProof of Object.values(proof.files)) {
-      const server = await this.getServer(fileProof.filePath);
-      if (server.sessionId !== proof.lspSession) {
-        throw new Error(
-          `semantic-session-drift: ${fileProof.file} uses ${server.sessionId}, expected ${proof.lspSession}`
-        );
+      for (const fileProof of Object.values(proof.files)) {
+        await this.withServer(fileProof.filePath, async (server) => {
+          if (server.sessionId !== proof.lspSession) {
+            throw new Error(
+              `semantic-session-drift: ${fileProof.file} uses ${server.sessionId}, expected ${proof.lspSession}`
+            );
+          }
+          const actual = server.documentManager.currentSourceSha256(fileProof.filePath);
+          if (actual !== fileProof.sourceSha256) {
+            throw new Error(
+              `semantic-source-drift: ${fileProof.file} changed from ${fileProof.sourceSha256} to ${actual}`
+            );
+          }
+        });
       }
-      const actual = server.documentManager.currentSourceSha256(fileProof.filePath);
-      if (actual !== fileProof.sourceSha256) {
-        throw new Error(
-          `semantic-source-drift: ${fileProof.file} changed from ${fileProof.sourceSha256} to ${actual}`
-        );
-      }
-    }
+    });
   }
 
   async findImplementation(filePath: string, position: Position): Promise<Location[]> {
-    const serverState = await this.getServer(filePath);
-    return opsFindImplementation(serverState, filePath, position);
+    return this.withServer(filePath, (serverState) =>
+      opsFindImplementation(serverState, filePath, position)
+    );
   }
 
   async prepareCallHierarchy(filePath: string, position: Position): Promise<CallHierarchyItem[]> {
-    const serverState = await this.getServer(filePath);
-    return opsPrepareCallHierarchy(serverState, filePath, position);
+    return this.withServer(filePath, (serverState) =>
+      opsPrepareCallHierarchy(serverState, filePath, position)
+    );
   }
 
   async incomingCalls(item: CallHierarchyItem): Promise<CallHierarchyIncomingCall[]> {
     const filePath = uriToPath(item.uri);
-    const serverState = await this.getServer(filePath);
-    return opsIncomingCalls(serverState, item);
+    return this.withServer(filePath, (serverState) => opsIncomingCalls(serverState, item));
   }
 
   async outgoingCalls(item: CallHierarchyItem): Promise<CallHierarchyOutgoingCall[]> {
     const filePath = uriToPath(item.uri);
-    const serverState = await this.getServer(filePath);
-    return opsOutgoingCalls(serverState, item);
+    return this.withServer(filePath, (serverState) => opsOutgoingCalls(serverState, item));
   }
 
   async preloadServers(debug = true): Promise<void> {

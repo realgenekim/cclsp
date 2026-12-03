@@ -29,7 +29,8 @@ test:
 
 dev-http:
 	@test -x "$(BUN)" || { echo "Run make setup first" >&2; exit 1; }
-	CCLSP_CONFIG_PATH="$(CCLSP_CONFIG_PATH)" "$(BUN)" run --watch index.ts serve-http --host "$(HOST)" --port "$(PORT)"
+	CCLSP_CONFIG_PATH="$(CCLSP_CONFIG_PATH)" CCLSP_BUN="$(BUN)" \
+		node scripts/dev-http-supervisor.mjs serve-http --host "$(HOST)" --port "$(PORT)"
 
 serve-http:
 	@test -x "$(BUN)" || { echo "Run make setup first" >&2; exit 1; }

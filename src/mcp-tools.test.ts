@@ -472,6 +472,12 @@ describe('MCP Tool Handlers', () => {
       mockClient.configuredWorkspaceRootsForExtension.mockReturnValue([
         realpathSync(workspaceRoot),
       ]);
+      mockClient.configuredWorkspaceCandidatesForNamespace.mockReturnValue({
+        roots: [realpathSync(workspaceRoot)],
+        files: [join(realpathSync(workspaceRoot), 'src', 'sample', 'core.clj')],
+        metadata_complete: true,
+        configured_root_count: 1,
+      });
       mockClient.getConfigStatus.mockReturnValue({
         workspaces: [
           {
@@ -503,6 +509,66 @@ describe('MCP Tool Handlers', () => {
             workspace_root: realpathSync(workspaceRoot),
           },
         },
+      });
+    });
+
+    it('returns warming evidence without restarting an initializing workspace', async () => {
+      const workspaceRoot = mkdtempSync(join(tmpdir(), 'cclsp-workspace-warming-'));
+      temporaryDirectories.push(workspaceRoot);
+      const definitionFile = join(workspaceRoot, 'src', 'sample', 'core.clj');
+      const source = '(ns sample.core)\n\n(defn target [] :current)\n';
+      mkdirSync(join(workspaceRoot, 'src', 'sample'), { recursive: true });
+      writeFileSync(definitionFile, source);
+      const sourceSha256 = createHash('sha256').update(source).digest('hex');
+      mockClient.synchronizeSemanticFiles.mockRejectedValue(
+        new Error('LSP workspace initialization still in progress (10000ms)')
+      );
+      mockClient.getConfigStatus.mockReturnValue({
+        workspaces: [
+          {
+            workspace_root: realpathSync(workspaceRoot),
+            initialized: false,
+            initialization_state: 'warming',
+            lsp_session: 'lsp-warming',
+            child_pid: 505,
+            started_at: '2026-08-09T18:13:05.000Z',
+          },
+        ],
+      });
+
+      const result = await resolveVarSurfaceTool.handler(
+        {
+          var: 'sample.core/target',
+          workspace_root: workspaceRoot,
+          source_anchor: {
+            file: 'src/sample/core.clj',
+            source_sha256: sourceSha256,
+            owner: 'target',
+            range: {
+              start: { line: 2, character: 0 },
+              end: { line: 2, character: 30 },
+            },
+            selection_range: {
+              start: { line: 2, character: 6 },
+              end: { line: 2, character: 12 },
+            },
+          },
+        },
+        asClient(mockClient)
+      );
+
+      expect(result.isError).toBe(true);
+      expect(mockClient.restartServers).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        status: 'warming',
+        provider_state: 'warming',
+        error_type: 'semantic-provider-warming',
+        workspace_root: realpathSync(workspaceRoot),
+        lsp_session: 'lsp-warming',
+        child_pid: 505,
+        source_unchanged: true,
+        retained_definition_evidence: { owner: 'target' },
+        next_action: 'wait_for_workspace',
       });
     });
 
@@ -587,7 +653,8 @@ describe('MCP Tool Handlers', () => {
       ).toBe(true);
     });
 
-    it('returns a typed clean miss with every configured candidate root', async () => {
+    // INTENT-TEST: CCLSP-RESOLUTION-001
+    it('workspace-resolution-refuses-unbounded-fallback', async () => {
       const parent = mkdtempSync(join(tmpdir(), 'cclsp-cross-root-miss-'));
       temporaryDirectories.push(parent);
       const callerRoot = join(parent, 'caller');
@@ -597,7 +664,6 @@ describe('MCP Tool Handlers', () => {
       const caller = realpathSync(callerRoot);
       const sibling = realpathSync(siblingRoot);
       mockClient.configuredWorkspaceRootsForExtension.mockReturnValue([caller, sibling]);
-      mockClient.workspaceSymbolForFile.mockResolvedValue([]);
 
       const result = await resolveVarSurfaceTool.handler(
         { var: 'sample.missing/target', workspace_root: caller },
@@ -607,15 +673,39 @@ describe('MCP Tool Handlers', () => {
       expect(result.isError).toBe(true);
       expect(result.structuredContent).toMatchObject({
         status: 'refused',
-        error_type: 'semantic-var-not-found',
+        error_type: 'semantic-workspace-metadata-incomplete',
         requested_workspace_root: caller,
         candidates: [],
-        workspace_outcomes: [
-          { workspace_root: caller, status: 'ok', exact_count: 0 },
-          { workspace_root: sibling, status: 'ok', exact_count: 0 },
-        ],
-        next_action: 'check_workspace_configuration',
+        workspace_outcomes: [],
+        workspace_selection: { strategy: 'metadata-incomplete-refusal' },
+        next_action: 'refresh_workspace_metadata',
       });
+      expect(mockClient.workspaceSymbolForFile).not.toHaveBeenCalled();
+    });
+
+    it('returns a typed clean miss without starting a worker when complete metadata has no candidate', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'cclsp-cross-root-clean-miss-'));
+      temporaryDirectories.push(root);
+      const caller = realpathSync(root);
+      mockClient.configuredWorkspaceRootsForExtension.mockReturnValue([caller]);
+      mockClient.configuredWorkspaceCandidatesForNamespace.mockReturnValue({
+        roots: [],
+        files: [],
+        metadata_complete: true,
+        configured_root_count: 1,
+      });
+
+      const result = await resolveVarSurfaceTool.handler(
+        { var: 'sample.missing/target', workspace_root: caller },
+        asClient(mockClient)
+      );
+
+      expect(result.structuredContent).toMatchObject({
+        status: 'refused',
+        error_type: 'semantic-var-not-found',
+        workspace_outcomes: [],
+      });
+      expect(mockClient.workspaceSymbolForFile).not.toHaveBeenCalled();
     });
 
     it('returns all exact candidates instead of guessing across workspaces', async () => {
@@ -633,6 +723,12 @@ describe('MCP Tool Handlers', () => {
       const caller = realpathSync(callerRoot);
       const sibling = realpathSync(siblingRoot);
       mockClient.configuredWorkspaceRootsForExtension.mockReturnValue([caller, sibling]);
+      mockClient.configuredWorkspaceCandidatesForNamespace.mockReturnValue({
+        roots: [caller, sibling],
+        files: [realpathSync(callerFile), realpathSync(siblingFile)],
+        metadata_complete: true,
+        configured_root_count: 2,
+      });
       mockClient.workspaceSymbolForFile.mockImplementation(async (filePath: string) => {
         const root = filePath.startsWith(caller) ? caller : sibling;
         return [
@@ -681,6 +777,12 @@ describe('MCP Tool Handlers', () => {
       const sibling = realpathSync(siblingRoot);
       const wedged = realpathSync(wedgedRoot);
       mockClient.configuredWorkspaceRootsForExtension.mockReturnValue([caller, sibling, wedged]);
+      mockClient.configuredWorkspaceCandidatesForNamespace.mockReturnValue({
+        roots: [caller, sibling, wedged],
+        files: [canonicalDefinitionFile],
+        metadata_complete: true,
+        configured_root_count: 3,
+      });
       mockClient.workspaceSymbolForFile.mockImplementation(async (filePath: string) => {
         if (filePath.startsWith(wedged)) {
           throw new Error('LSP request timeout: workspace/symbol (10000ms)');
@@ -812,6 +914,12 @@ describe('MCP Tool Handlers', () => {
     });
 
     it('resolves one fully qualified Var directly to owner-enriched references', async () => {
+      mockClient.configuredWorkspaceCandidatesForNamespace.mockReturnValue({
+        roots: [realpathSync(tmpdir())],
+        files: [SRC_IMPL],
+        metadata_complete: true,
+        configured_root_count: 1,
+      });
       mockClient.workspaceSymbol.mockResolvedValue([
         {
           name: 'target',

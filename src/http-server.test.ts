@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { type HttpServerRuntime, startHttpServer } from './http-server.js';
+import { type HttpServerRuntime, ensureProcessLocale, startHttpServer } from './http-server.js';
 
 const configPath = new URL('../cclsp.json', import.meta.url).pathname;
 let runtime: HttpServerRuntime | undefined;
@@ -18,6 +18,12 @@ afterEach(async () => {
 });
 
 describe('persistent Streamable HTTP development server', () => {
+  test('supplies a UTF-8 locale for language-server children under launchd', () => {
+    const environment: NodeJS.ProcessEnv = {};
+    expect(ensureProcessLocale(environment)).toEqual({ lang: 'C.UTF-8', lc_all: 'C.UTF-8' });
+    expect(environment).toMatchObject({ LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' });
+  });
+
   test('hot-loads an atomically replaced workspace config without changing the server PID', async () => {
     const root = mkdtempSync(join(tmpdir(), 'cclsp-hot-config-'));
     const firstRoot = join(root, 'first');
@@ -89,6 +95,12 @@ describe('persistent Streamable HTTP development server', () => {
       runtime_started_at: expect.any(String),
       runtime_current: true,
       restart_required: false,
+      runtime_environment: {
+        locale: {
+          lang: expect.any(String),
+          lc_all: expect.any(String),
+        },
+      },
       mcp_requests: {
         active_count: 0,
         active: [],
